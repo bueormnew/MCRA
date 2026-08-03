@@ -65,6 +65,10 @@ __all__ = [
     "save_model",
     "Trainer",
     "GenerationConfig",
+    # HuggingFace integration (lazy — requires mcr-attention[hf])
+    "MCRAttentionForHF",
+    "push_to_hub",
+    "from_pretrained",
     # Metadata
     "__version__",
     "__author__",
@@ -72,7 +76,10 @@ __all__ = [
 ]
 
 
-def _hf():
-    """Lazy import of HuggingFace integration (requires transformers + huggingface-hub)."""
-    from mcr_attention import hf as _hf_module
-    return _hf_module
+def __getattr__(name: str):
+    """Lazy-load HuggingFace symbols to avoid hard dependency on transformers/huggingface-hub."""
+    _hf_exports = {"MCRAttentionForHF", "push_to_hub", "from_pretrained"}
+    if name in _hf_exports:
+        from mcr_attention import hf as _hf_module
+        return getattr(_hf_module, name)
+    raise AttributeError(f"module 'mcr_attention' has no attribute {name!r}")
