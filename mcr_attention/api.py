@@ -1,42 +1,54 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 - Non-commercial use only.
-# Contact: dalusx64@gmail.com | GitHub: bueormnew
-"""High-level API for MCR-Attention models.
+# Licensed under the GNU Affero General Public License v3.0 or later.
+"""High-level API for MCR-Attention V3.0.
 
-Provides user-friendly functions for creating, training, saving, loading,
-and generating with MCR-Attention models.
+User-friendly functions for creating, training, saving, loading, and
+generating with MCR-Attention models. The V3 :class:`Trainer` trains with a
+**causal, multi-position** objective (a training signal at every position),
+cosine learning-rate decay, optional mixed precision, and selective weight
+decay — all while keeping the model's linear-cost philosophy.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
 import torch
 import torch.nn as nn
 
-from mcr_attention.config import MCRAttentionConfig
-from mcr_attention.model import MCRAttentionModel
+from mcr_attention.config import MCRConfig
+from mcr_attention.model import MCRModel
 
 
 def _detect_device() -> str:
-    """Auto-detect the best available device.
-
-    Priority: cuda > mps > cpu.
-
-    Returns:
-        Device string suitable for torch.device().
-    """
+    """Auto-detect the best available device (cuda > mps > cpu)."""
     if torch.cuda.is_available():
         return "cuda"
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
+
+
+def _is_v3_config(config_dict: dict) -> bool:
+    """Heuristic: is this a V3 checkpoint config?
+
+    ``arch_version`` is authoritative when present. Truly legacy V2 checkpoints
+    have neither ``arch_version`` nor ``num_layers``.
+    """
+    ver = str(config_dict.get("arch_version", ""))
+    if ver:
+        return ver.startswith("3")
+    return "num_layers" in config_dict
+
+
+# --------------------------------------------------------------------------- configs
 
 
 @dataclass
@@ -45,10 +57,10 @@ class GenerationConfig:
 
     Attributes:
         max_tokens: Maximum number of tokens to generate.
-        temperature: Sampling temperature (1.0 = normal, <1 = sharper, >1 = flatter).
+        temperature: Sampling temperature (<1 sharper, >1 flatter, 0 = greedy).
         top_k: Top-k filtering (0 = disabled).
-        top_p: Top-p / nucleus sampling threshold (1.0 = disabled).
-        repetition_penalty: Penalty for repeated tokens (1.0 = no penalty).
+        top_p: Nucleus sampling threshold (1.0 = disabled).
+        repetition_penalty: Penalty for repeated tokens (1.0 = disabled).
         seed: Optional random seed for reproducibility.
     """
 
@@ -65,73 +77,133 @@ class TrainingConfig:
     """Configuration for training.
 
     Attributes:
-        learning_rate: Learning rate for AdamW optimizer.
-        weight_decay: Weight decay (L2 regularization).
+        learning_rate: Peak learning rate for AdamW (after warmup).
+        min_lr: Minimum learning rate at the end of cosine decay.
+        weight_decay: Weight decay applied to matrix weights only (biases,
+            norms, embeddings and ``lambda_param`` are excluded).
         max_grad_norm: Maximum gradient norm for clipping.
-        batch_size: Number of sequences per training step.
-        num_epochs: Number of full passes over data (mutually exclusive with num_steps).
+        batch_size: Number of sequences per step.
         num_steps: Total training steps (takes precedence over num_epochs).
-        warmup_steps: Number of linear warmup steps.
+        num_epochs: Optional epoch count (used if num_steps is None).
+        warmup_steps: Linear warmup steps before cosine decay.
+        lr_schedule: ``"cosine"`` or ``"constant"``.
+        label_smoothing: Cross-entropy label smoothing.
+        use_amp: Enable mixed-precision autocast on CUDA.
+        grad_accum_steps: Gradient accumulation steps (effective batch =
+            batch_size * grad_accum_steps).
         log_interval: Log metrics every N steps.
         save_interval: Save checkpoint every N steps.
         save_dir: Directory to save checkpoints (None = no saving).
-        device: Device string ("auto", "cpu", "cuda", "mps").
+        device: ``"auto"``, ``"cpu"``, ``"cuda"`` or ``"mps"``.
     """
 
     learning_rate: float = 5e-4
+    min_lr: float = 0.0
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     batch_size: int = 16
-    num_epochs: int | None = None
     num_steps: int | None = 1000
+    num_epochs: int | None = None
     warmup_steps: int = 100
+    lr_schedule: str = "cosine"
+    label_smoothing: float = 0.0
+    use_amp: bool = True
+    grad_accum_steps: int = 1
     log_interval: int = 50
     save_interval: int = 500
     save_dir: str | None = None
     device: str = "auto"
 
 
+# --------------------------------------------------------------------------- trainer
+
+
+def _build_param_groups(model: nn.Module, weight_decay: float) -> list[dict]:
+    """Separate parameters into decay / no-decay groups."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if (
+            name.endswith("bias")
+            or "norm" in name
+            or "embed" in name
+            or name.endswith("lambda_param")
+            or p.ndim < 2
+        ):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
 class Trainer:
     """High-level trainer for MCR-Attention models.
 
-    Supports AdamW with linear warmup, gradient clipping, periodic
-    checkpointing, evaluation callbacks, and custom training callbacks.
-
-    Args:
-        model: The MCR-Attention model to train.
-        config: Training configuration. Uses defaults if None.
-
-    Example:
-        trainer = Trainer(model, TrainingConfig(num_steps=1000))
-        stats = trainer.fit(data_fn)
+    Features: AdamW with parameter-group selective weight decay, warmup +
+    cosine LR decay (or constant), optional mixed precision, gradient
+    clipping, gradient accumulation, periodic checkpointing, evaluation and
+    step callbacks, and causal multi-position cross-entropy.
     """
 
-    def __init__(
-        self, model: MCRAttentionModel, config: TrainingConfig | None = None
-    ) -> None:
+    def __init__(self, model: nn.Module, config: TrainingConfig | None = None) -> None:
         self.config = config or TrainingConfig()
         self.device = (
             _detect_device() if self.config.device == "auto" else self.config.device
         )
         self.model = model.to(self.device)
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+            _build_param_groups(self.model, self.config.weight_decay),
             lr=self.config.learning_rate,
-            weight_decay=self.config.weight_decay,
         )
+        self.use_amp = self.config.use_amp and self.device == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
         self._step = 0
+        self._total_steps = self.config.num_steps or 0
 
-    def _get_lr(self) -> float:
-        """Compute learning rate with linear warmup."""
-        if self._step < self.config.warmup_steps:
-            return self.config.learning_rate * (self._step / max(self.config.warmup_steps, 1))
-        return self.config.learning_rate
+    def _total_for_schedule(self) -> int:
+        return self._total_steps or 1
 
-    def _update_lr(self) -> None:
-        """Update optimizer learning rate based on current step."""
-        lr = self._get_lr()
-        for param_group in self.optimizer.param_groups:
-            param_group["lr"] = lr
+    def _get_lr(self, step: int) -> float:
+        base, warm = self.config.learning_rate, max(self.config.warmup_steps, 1)
+        if step < warm:
+            return base * step / warm
+        if self.config.lr_schedule != "cosine":
+            return base
+        progress = min(1.0, (step - warm) / max(1, self._total_for_schedule() - warm))
+        return self.config.min_lr + 0.5 * (base - self.config.min_lr) * (1.0 + math.cos(math.pi * progress))
+
+    def _update_lr(self, step: int) -> None:
+        lr = self._get_lr(step)
+        for g in self.optimizer.param_groups:
+            g["lr"] = lr
+
+    def _compute_loss(
+        self, logits: torch.Tensor, input_ids: torch.Tensor, targets: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Causal multi-position cross-entropy from [B, N, vocab] logits."""
+        if targets is None:
+            # Auto-shift: predict token t+1 from positions 0..N-2.
+            pred = logits[:, :-1, :]
+            tgt = input_ids[:, 1:]
+        elif targets.dim() == 1:
+            # Single-target (V2-style): use the last position's prediction.
+            return nn.functional.cross_entropy(
+                logits[:, -1, :],
+                targets,
+                label_smoothing=self.config.label_smoothing,
+            )
+        else:
+            pred = logits[:, :-1, :]
+            tgt = targets[:, 1:]
+        return nn.functional.cross_entropy(
+            pred.reshape(-1, pred.size(-1)),
+            tgt.reshape(-1),
+            label_smoothing=self.config.label_smoothing,
+        )
 
     def fit(
         self,
@@ -142,103 +214,89 @@ class Trainer:
         """Train the model.
 
         Args:
-            data_fn: Callable that returns (input_ids [B, N], targets [B]) batches.
-                Called as data_fn() each step — should return tensors on CPU
-                (they will be moved to device automatically).
-            eval_fn: Optional evaluation function called at each save_interval.
-                Called as eval_fn(model) and should return a dict of metrics.
-            callbacks: Optional list of callback functions called each step as
-                callback(step, loss, model).
+            data_fn: Returns either ``input_ids [B, N]`` (targets are
+                auto-shifted) or ``(input_ids [B, N], targets [B, N])`` /
+                ``(input_ids [B, N], targets [B])``. Tensors may be on CPU.
+            eval_fn: Optional ``eval_fn(model) -> dict`` called every
+                ``save_interval``.
+            callbacks: Optional ``callback(step, loss, model)`` callables.
 
         Returns:
-            Dict with training statistics:
-                - final_loss: Last recorded loss value.
-                - total_steps: Number of steps completed.
-                - total_time: Wall clock time in seconds.
-                - eval_results: List of eval dicts (if eval_fn provided).
+            Dict with ``final_loss``, ``total_steps``, ``total_time``,
+            ``eval_results``.
         """
         self.model.train()
+        # Resolve num_steps (num_epochs not supported without a known dataset
+        # size; num_steps is required for the schedule).
         num_steps = self.config.num_steps or 1000
+        self._total_steps = num_steps
         eval_results: list[dict] = []
         start_time = time.time()
         last_loss = 0.0
+        accum = max(1, self.config.grad_accum_steps)
 
         for step in range(1, num_steps + 1):
             self._step = step
-            self._update_lr()
+            self._update_lr(step)
 
-            # Get batch and move to device
-            input_ids, targets = data_fn()
+            batch = data_fn()
+            if isinstance(batch, (tuple, list)):
+                input_ids, targets = batch
+            else:
+                input_ids, targets = batch, None
             input_ids = input_ids.to(self.device)
-            targets = targets.to(self.device)
+            if targets is not None:
+                targets = targets.to(self.device)
 
-            # Forward
-            self.optimizer.zero_grad()
-            logits = self.model(input_ids)
-            loss = nn.functional.cross_entropy(logits, targets)
+            self.optimizer.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", enabled=self.use_amp):
+                logits = self.model(input_ids)
+                loss = self._compute_loss(logits, input_ids, targets) / accum
 
-            # Backward
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), self.config.max_grad_norm
-            )
-            self.optimizer.step()
+            self.scaler.scale(loss).backward()
 
-            last_loss = loss.item()
+            if step % accum == 0 or step == num_steps:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                self.optimizer.zero_grad(set_to_none=True)
 
-            # Logging
+            last_loss = loss.item() * accum
+
             if step % self.config.log_interval == 0 or step == 1:
                 elapsed = time.time() - start_time
                 lr = self.optimizer.param_groups[0]["lr"]
                 print(
-                    f"Step {step:>6d}/{num_steps} | "
-                    f"Loss: {last_loss:.4f} | "
-                    f"LR: {lr:.2e} | "
-                    f"Time: {elapsed:.1f}s"
+                    f"Step {step:>6d}/{num_steps} | Loss: {last_loss:.4f} | "
+                    f"LR: {lr:.2e} | Time: {elapsed:.1f}s"
                 )
 
-            # Callbacks
             if callbacks:
                 for cb in callbacks:
                     cb(step, last_loss, self.model)
 
-            # Checkpointing and evaluation
             if self.config.save_interval and step % self.config.save_interval == 0:
                 if self.config.save_dir:
-                    checkpoint_path = os.path.join(
-                        self.config.save_dir, f"checkpoint-{step}"
-                    )
                     save_model(
                         self.model,
-                        checkpoint_path,
+                        os.path.join(self.config.save_dir, f"checkpoint-{step}"),
                         metadata={"step": step, "loss": last_loss},
                     )
-
                 if eval_fn:
-                    eval_result = eval_fn(self.model)
-                    eval_results.append({"step": step, **eval_result})
-                    print(f"  Eval @ step {step}: {eval_result}")
+                    res = eval_fn(self.model)
+                    eval_results.append({"step": step, **res})
+                    print(f"  Eval @ step {step}: {res}")
 
-        total_time = time.time() - start_time
         return {
             "final_loss": last_loss,
             "total_steps": num_steps,
-            "total_time": total_time,
+            "total_time": time.time() - start_time,
             "eval_results": eval_results,
         }
 
     def evaluate(self, eval_fn: Callable, num_batches: int = 10) -> dict:
-        """Run evaluation.
-
-        Args:
-            eval_fn: Evaluation function called as eval_fn(model).
-                Should return a dict of metrics.
-            num_batches: Unused (kept for API compatibility). The eval_fn
-                controls how many batches to evaluate.
-
-        Returns:
-            Dict of evaluation metrics from eval_fn.
-        """
+        """Run ``eval_fn(model)`` in eval mode (num_batches kept for API compat)."""
         self.model.eval()
         with torch.no_grad():
             result = eval_fn(self.model)
@@ -246,266 +304,171 @@ class Trainer:
         return result
 
 
-def create_model(config: MCRAttentionConfig | None = None, **kwargs) -> MCRAttentionModel:
-    """Create a new MCR-Attention model.
+# --------------------------------------------------------------------------- model lifecycle
 
-    Args:
-        config: MCRAttentionConfig instance, or pass kwargs directly.
-        **kwargs: Override config parameters (used if config is None,
-            or merged into config if provided).
 
-    Returns:
-        Initialized MCRAttentionModel ready for training.
+def create_model(config: MCRConfig | None = None, **kwargs) -> MCRModel:
+    """Create a new V3 MCR-Attention model.
 
-    Example:
-        model = create_model(vocab_size=32000, d_model=512)
-        model = create_model(MCRConfig(vocab_size=32000))
+    Pass either a :class:`MCRConfig` or keyword arguments.
     """
     if config is None:
-        config = MCRAttentionConfig(**kwargs)
+        config = MCRConfig(**kwargs)
     elif kwargs:
-        # Merge kwargs into existing config
-        config_dict = {
-            f.name: getattr(config, f.name)
-            for f in config.__dataclass_fields__.values()
-        }
+        config_dict = {f.name: getattr(config, f.name) for f in config.__dataclass_fields__.values()}
         config_dict.update(kwargs)
-        config = MCRAttentionConfig(**config_dict)
-
-    return MCRAttentionModel(config)
+        config = MCRConfig(**config_dict)
+    return MCRModel(config)
 
 
 def save_model(
-    model: MCRAttentionModel,
+    model: nn.Module,
     path: str,
-    config: MCRAttentionConfig | None = None,
+    config: MCRConfig | None = None,
     metadata: dict | None = None,
 ) -> None:
-    """Save model to directory.
-
-    Saves:
-        - config.json: Model configuration parameters.
-        - model.pt: Model state dict (weights).
-        - metadata.json: Optional metadata (training info, etc.).
-
-    Args:
-        model: The MCR-Attention model to save.
-        path: Directory to save to (created if doesn't exist).
-        config: Config to save. Uses model.config if available and this is None.
-        metadata: Optional dict of extra info to save alongside.
-    """
+    """Save model + config + optional metadata to a directory."""
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
 
-    # Resolve config
     if config is None:
         config = getattr(model, "config", None)
     if config is None:
-        raise ValueError(
-            "No config provided and model has no .config attribute. "
-            "Pass config explicitly."
-        )
+        raise ValueError("No config provided and model has no .config attribute.")
 
-    # Save config as JSON
-    config_dict = asdict(config)
     with open(path / "config.json", "w", encoding="utf-8") as f:
-        json.dump(config_dict, f, indent=2)
+        json.dump(asdict(config), f, indent=2)
 
-    # Save model weights
     torch.save(model.state_dict(), path / "model.pt")
 
-    # Save metadata if provided
     if metadata is not None:
         with open(path / "metadata.json", "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
 
 
-def load_model(path: str, device: str = "cpu") -> MCRAttentionModel:
-    """Load model from directory.
+def load_model(path: str, device: str = "cpu") -> nn.Module:
+    """Load a model, auto-detecting V2 vs V3 from the saved config.
 
-    Expects the directory to contain:
-        - config.json: Model configuration.
-        - model.pt: Model state dict.
-
-    Args:
-        path: Directory containing config.json and model.pt.
-        device: Device to load weights onto ("cpu", "cuda", "mps", or "auto").
-
-    Returns:
-        Loaded MCRAttentionModel ready for inference.
-
-    Raises:
-        FileNotFoundError: If config.json or model.pt not found.
+    Old V2 checkpoints instantiate the legacy V2 class (bit-exact behavior);
+    V3 checkpoints instantiate :class:`MCRModel`.
     """
     path = Path(path)
-
     if device == "auto":
         device = _detect_device()
 
-    # Load config
     config_path = path / "config.json"
     if not config_path.exists():
         raise FileNotFoundError(f"Config not found at {config_path}")
-
     with open(config_path, "r", encoding="utf-8") as f:
         config_dict = json.load(f)
 
-    config = MCRAttentionConfig(**config_dict)
+    config = MCRConfig(**config_dict)
+    is_v3 = _is_v3_config(config_dict)
 
-    # Create model
-    model = MCRAttentionModel(config)
+    if is_v3:
+        model = MCRModel(config)
+    else:
+        from mcr_attention.legacy import MCRAttentionModelV2
 
-    # Load weights
+        model = MCRAttentionModelV2(config)
+
     weights_path = path / "model.pt"
     if not weights_path.exists():
         raise FileNotFoundError(f"Weights not found at {weights_path}")
-
     state_dict = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
-
     return model
 
 
+# --------------------------------------------------------------------------- generation
+
+
+@torch.no_grad()
 def generate(
-    model: MCRAttentionModel,
+    model: nn.Module,
     prompt: list[int],
     config: GenerationConfig | None = None,
     **kwargs,
 ) -> list[int]:
-    """Generate tokens from a prompt.
+    """Generate tokens from a prompt via O(1)-per-token streaming.
 
-    Supports:
-        - Temperature sampling
-        - Top-k filtering
-        - Top-p (nucleus) sampling
-        - Repetition penalty
-
-    Args:
-        model: Trained MCR-Attention model.
-        prompt: List of token IDs as context.
-        config: Generation config, or pass kwargs directly.
-        **kwargs: Override generation config parameters.
-
-    Returns:
-        List of generated token IDs (not including prompt).
+    Supports temperature, top-k, top-p and repetition penalty.
     """
     if config is None:
         config = GenerationConfig(**kwargs)
     elif kwargs:
-        # Merge kwargs
         for k, v in kwargs.items():
             if hasattr(config, k):
                 setattr(config, k, v)
 
-    # Set seed if specified
     if config.seed is not None:
         torch.manual_seed(config.seed)
 
     model.eval()
     device = next(model.parameters()).device
-
     generated: list[int] = []
-    all_tokens = list(prompt)  # Track all tokens for repetition penalty
+    all_tokens = list(prompt)
 
-    # Initialize streaming states
     states = model.init_stream_states(batch_size=1)
-    states = [s.to(device) for s in states]
+    states = _states_to_device(states, device)
 
-    # Feed prompt through streaming to build state
-    with torch.no_grad():
-        logits = None
-        for pos, token_id in enumerate(prompt):
-            token_tensor = torch.tensor([[token_id]], device=device)
-            logits, states = model.stream_step(token_tensor, states, position=pos)
+    logits = None
+    for pos, token_id in enumerate(prompt):
+        logits, states = model.stream_step(torch.tensor([[token_id]], device=device), states, pos)
+    if logits is None:
+        logits, states = model.stream_step(torch.tensor([[0]], device=device), states, 0)
 
-        if logits is None:
-            # Empty prompt — initialize with a dummy forward
-            token_tensor = torch.tensor([[0]], device=device)
-            logits, states = model.stream_step(token_tensor, states, position=0)
+    for i in range(config.max_tokens):
+        nxt = logits.squeeze(0).clone()
 
-        # Generate tokens
-        for i in range(config.max_tokens):
-            next_token_logits = logits.squeeze(0).clone()  # [vocab_size]
+        if config.repetition_penalty != 1.0 and all_tokens:
+            prev = torch.tensor(list(set(all_tokens)), device=device, dtype=torch.long)
+            penalty = torch.where(nxt[prev] > 0, 1.0 / config.repetition_penalty, config.repetition_penalty)
+            nxt[prev] = nxt[prev] * penalty
 
-            # Apply repetition penalty
-            if config.repetition_penalty != 1.0:
-                for prev_token in set(all_tokens):
-                    if next_token_logits[prev_token] > 0:
-                        next_token_logits[prev_token] /= config.repetition_penalty
-                    else:
-                        next_token_logits[prev_token] *= config.repetition_penalty
+        if config.temperature <= 0:
+            next_token = nxt.argmax().item()
+        else:
+            nxt = nxt / config.temperature
+            if config.top_k > 0:
+                nxt = _top_k_filter(nxt, config.top_k)
+            if config.top_p < 1.0:
+                nxt = _top_p_filter(nxt, config.top_p)
+            probs = torch.softmax(nxt, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1).item()
 
-            # Apply temperature
-            if config.temperature <= 0:
-                # Greedy
-                next_token = next_token_logits.argmax().item()
-            else:
-                next_token_logits = next_token_logits / config.temperature
-
-                # Apply top-k filtering
-                if config.top_k > 0:
-                    next_token_logits = _top_k_filter(next_token_logits, config.top_k)
-
-                # Apply top-p (nucleus) filtering
-                if config.top_p < 1.0:
-                    next_token_logits = _top_p_filter(next_token_logits, config.top_p)
-
-                # Sample
-                probs = torch.softmax(next_token_logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1).item()
-
-            generated.append(next_token)
-            all_tokens.append(next_token)
-
-            # Feed back
-            token_tensor = torch.tensor([[next_token]], device=device)
-            position = len(prompt) + i
-            logits, states = model.stream_step(token_tensor, states, position=position)
+        generated.append(next_token)
+        all_tokens.append(next_token)
+        logits, states = model.stream_step(
+            torch.tensor([[next_token]], device=device), states, position=len(prompt) + i
+        )
 
     return generated
 
 
+def _states_to_device(states, device):
+    """Move nested streaming states to a device (V2 list or V3 nested list)."""
+    if not states:
+        return states
+    if isinstance(states[0], torch.Tensor):
+        return [s.to(device) for s in states]
+    return [[s.to(device) for s in block_states] for block_states in states]
+
+
 def _top_k_filter(logits: torch.Tensor, k: int) -> torch.Tensor:
-    """Filter logits to keep only top-k values, setting others to -inf.
-
-    Args:
-        logits: 1D tensor of logits [vocab_size].
-        k: Number of top values to keep.
-
-    Returns:
-        Filtered logits with non-top-k set to -inf.
-    """
     if k >= logits.size(-1):
         return logits
     values, _ = torch.topk(logits, k)
-    min_value = values[-1]
-    return torch.where(logits >= min_value, logits, torch.full_like(logits, float("-inf")))
+    return torch.where(logits >= values[-1], logits, torch.full_like(logits, float("-inf")))
 
 
 def _top_p_filter(logits: torch.Tensor, p: float) -> torch.Tensor:
-    """Filter logits using nucleus (top-p) sampling.
-
-    Keeps the smallest set of tokens whose cumulative probability
-    exceeds p, setting all other logits to -inf.
-
-    Args:
-        logits: 1D tensor of logits [vocab_size].
-        p: Cumulative probability threshold.
-
-    Returns:
-        Filtered logits.
-    """
     sorted_logits, sorted_indices = torch.sort(logits, descending=True)
     cumulative_probs = torch.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-
-    # Remove tokens with cumulative probability above the threshold
-    # Shift right so we keep the first token that crosses the threshold
     sorted_mask = cumulative_probs - torch.softmax(sorted_logits, dim=-1) >= p
     sorted_logits[sorted_mask] = float("-inf")
-
-    # Scatter back to original order
     result = torch.full_like(logits, float("-inf"))
     result.scatter_(0, sorted_indices, sorted_logits)
     return result

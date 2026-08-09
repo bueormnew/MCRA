@@ -1,11 +1,10 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 - Non-commercial use only.
-# Contact: dalusx64@gmail.com | GitHub: bueormnew
-"""Fine-tuning utilities for MCR-Attention models.
+# Licensed under the GNU Affero General Public License v3.0 or later.
+"""Fine-tuning utilities for MCR-Attention V3.0.
 
-Provides tools for adapting pretrained MCR-Attention models to new tasks
-with support for selective layer freezing and fine-tuning specific components.
+Selective layer freezing and parameter-efficient fine-tuning hooks, with the
+same causal multi-position objective as :class:`~mcr_attention.api.Trainer`.
 """
 
 from __future__ import annotations
@@ -17,9 +16,7 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
-from mcr_attention.config import MCRAttentionConfig
-from mcr_attention.model import MCRAttentionModel
-from mcr_attention.api import save_model, _detect_device
+from mcr_attention.api import _build_param_groups, _detect_device, save_model
 
 
 @dataclass
@@ -28,16 +25,16 @@ class FinetuneConfig:
 
     Attributes:
         learning_rate: Learning rate (typically lower than pretraining).
-        weight_decay: Weight decay (L2 regularization).
+        weight_decay: Weight decay (matrices only).
         max_grad_norm: Maximum gradient norm for clipping.
-        batch_size: Number of sequences per step.
+        batch_size: Sequences per step.
         num_steps: Total fine-tuning steps.
-        freeze_embeddings: Whether to freeze the embedding layer.
-        freeze_memory: Whether to freeze recurrent memory scales.
-        freeze_router: Whether to freeze the attention router.
-        lora_rank: LoRA rank (0 = disabled, future feature).
+        freeze_embeddings: Freeze the embedding layer.
+        freeze_memory: Freeze all block memories.
+        freeze_router: Freeze all block routers.
+        freeze_ffn: Freeze all block feed-forward networks.
         log_interval: Log metrics every N steps.
-        device: Device string ("auto", "cpu", "cuda", "mps").
+        device: ``"auto"``/``"cpu"``/``"cuda"``/``"mps"``.
     """
 
     learning_rate: float = 1e-4
@@ -48,96 +45,65 @@ class FinetuneConfig:
     freeze_embeddings: bool = False
     freeze_memory: bool = False
     freeze_router: bool = False
-    lora_rank: int = 0
+    freeze_ffn: bool = False
     log_interval: int = 50
     device: str = "auto"
 
 
-def freeze_layers(model: MCRAttentionModel, config: FinetuneConfig) -> None:
-    """Freeze specified layers for fine-tuning.
+def freeze_layers(model: nn.Module, config: FinetuneConfig) -> None:
+    """Freeze components per config (works on V3 block models and V2 models)."""
+    if config.freeze_embeddings and hasattr(model, "embedding"):
+        for p in model.embedding.parameters():
+            p.requires_grad = False
 
-    Sets requires_grad=False on parameters belonging to frozen components.
-    After calling this, only unfrozen parameters will be updated by the optimizer.
-
-    Args:
-        model: The MCR-Attention model.
-        config: FinetuneConfig specifying which layers to freeze.
-    """
-    if config.freeze_embeddings:
-        for param in model.embedding.parameters():
-            param.requires_grad = False
+    def _freeze_blocks(attr: str, predicate):
+        blocks = getattr(model, "blocks", None)
+        if blocks is not None:
+            for blk in blocks:
+                if hasattr(blk, attr):
+                    for p in getattr(blk, attr).parameters():
+                        p.requires_grad = predicate
+        else:  # V2 model: memory/router are top-level
+            mod = getattr(model, attr, None)
+            if mod is not None:
+                for p in mod.parameters():
+                    p.requires_grad = predicate
 
     if config.freeze_memory:
-        for param in model.memory.parameters():
-            param.requires_grad = False
-
+        _freeze_blocks("memory", False)
     if config.freeze_router:
-        for param in model.router.parameters():
-            param.requires_grad = False
+        _freeze_blocks("router", False)
+    if config.freeze_ffn:
+        _freeze_blocks("ffn", False)
 
 
-def unfreeze_all(model: MCRAttentionModel) -> None:
-    """Unfreeze all parameters in the model.
-
-    Restores requires_grad=True on all parameters, undoing any
-    previous freeze operations.
-
-    Args:
-        model: The MCR-Attention model.
-    """
-    for param in model.parameters():
-        param.requires_grad = True
+def unfreeze_all(model: nn.Module) -> None:
+    """Restore ``requires_grad=True`` on all parameters."""
+    for p in model.parameters():
+        p.requires_grad = True
 
 
-def freeze_all_except(model: MCRAttentionModel, module_names: list[str]) -> None:
-    """Freeze all parameters except those in specified modules.
-
-    Useful for fine-tuning only specific components (e.g., just the head).
-
-    Args:
-        model: The MCR-Attention model.
-        module_names: List of top-level module attribute names to keep unfrozen
-            (e.g., ["head"], ["router", "head"]).
-    """
-    # First freeze everything
-    for param in model.parameters():
-        param.requires_grad = False
-
-    # Unfreeze specified modules
+def freeze_all_except(model: nn.Module, module_names: list[str]) -> None:
+    """Freeze everything except the listed top-level module attribute names."""
+    for p in model.parameters():
+        p.requires_grad = False
     for name in module_names:
         module = getattr(model, name, None)
         if module is not None:
-            for param in module.parameters():
-                param.requires_grad = True
+            for p in module.parameters():
+                p.requires_grad = True
 
 
-def get_trainable_params(model: MCRAttentionModel) -> dict:
-    """Get summary of trainable vs frozen parameters.
-
-    Args:
-        model: The MCR-Attention model.
-
-    Returns:
-        Dict with:
-            - total_params: Total parameter count.
-            - trainable_params: Number of trainable parameters.
-            - frozen_params: Number of frozen parameters.
-            - trainable_pct: Percentage of trainable parameters.
-            - by_module: Dict mapping module names to (trainable, total) counts.
-    """
-    total = 0
-    trainable = 0
+def get_trainable_params(model: nn.Module) -> dict:
+    """Summarize trainable vs frozen parameters (per top-level module)."""
+    total = trainable = 0
     by_module: dict[str, tuple[int, int]] = {}
-
     for name, module in model.named_children():
         mod_total = sum(p.numel() for p in module.parameters())
-        mod_trainable = sum(
-            p.numel() for p in module.parameters() if p.requires_grad
-        )
+        mod_trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
         by_module[name] = (mod_trainable, mod_total)
         total += mod_total
         trainable += mod_trainable
-
     return {
         "total_params": total,
         "trainable_params": trainable,
@@ -148,96 +114,71 @@ def get_trainable_params(model: MCRAttentionModel) -> dict:
 
 
 def finetune(
-    model: MCRAttentionModel,
+    model: nn.Module,
     data_fn: Callable,
     config: FinetuneConfig | None = None,
     save_path: str | None = None,
 ) -> dict:
-    """Fine-tune a pretrained model on new data.
-
-    Applies layer freezing per config, trains only unfrozen parameters,
-    and optionally saves the fine-tuned model.
-
-    Args:
-        model: Pretrained MCR-Attention model.
-        data_fn: Callable returning (input_ids [B, N], targets [B]) batches.
-            Called as data_fn() each step. Tensors should be on CPU.
-        config: Fine-tuning configuration. Uses defaults if None.
-        save_path: Optional path to save the fine-tuned model after training.
-
-    Returns:
-        Dict with training stats:
-            - final_loss: Last recorded loss value.
-            - num_steps: Total steps completed.
-            - total_time: Wall clock time in seconds.
-            - trainable_params: Number of trainable parameters.
-            - frozen_params: Number of frozen parameters.
-    """
+    """Fine-tune a pretrained model on new data with selective freezing."""
     if config is None:
         config = FinetuneConfig()
-
     device = _detect_device() if config.device == "auto" else config.device
     model = model.to(device)
-
-    # Apply layer freezing
     freeze_layers(model, config)
 
-    # Report parameter status
-    param_info = get_trainable_params(model)
-    print(f"Fine-tuning MCR-Attention model")
-    print(f"  Trainable params: {param_info['trainable_params']:,} "
-          f"({param_info['trainable_pct']:.1f}%)")
-    print(f"  Frozen params:    {param_info['frozen_params']:,}")
-    print(f"  Device: {device}")
-    print(f"  Steps: {config.num_steps}, LR: {config.learning_rate}")
+    info = get_trainable_params(model)
+    print("Fine-tuning MCR-Attention model")
+    print(f"  Trainable params: {info['trainable_params']:,} ({info['trainable_pct']:.1f}%)")
+    print(f"  Frozen params:    {info['frozen_params']:,}")
+    print(f"  Device: {device} | Steps: {config.num_steps} | LR: {config.learning_rate}")
     print("-" * 50)
 
-    # Only optimize trainable parameters
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
-        raise ValueError(
-            "No trainable parameters! All layers are frozen. "
-            "Adjust FinetuneConfig freeze settings."
-        )
+        raise ValueError("No trainable parameters! Adjust FinetuneConfig freeze settings.")
 
     optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
+        _build_param_groups(model, config.weight_decay), lr=config.learning_rate
     )
+    use_amp = device == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     model.train()
-    start_time = time.time()
+    start = time.time()
     last_loss = 0.0
-
     for step in range(1, config.num_steps + 1):
-        input_ids, targets = data_fn()
+        batch = data_fn()
+        input_ids, targets = (batch if isinstance(batch, (tuple, list)) else (batch, None))
         input_ids = input_ids.to(device)
-        targets = targets.to(device)
+        if targets is not None:
+            targets = targets.to(device)
 
-        optimizer.zero_grad()
-        logits = model(input_ids)
-        loss = nn.functional.cross_entropy(logits, targets)
-        loss.backward()
-
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", enabled=use_amp):
+            logits = model(input_ids)
+            if targets is None:
+                loss = nn.functional.cross_entropy(
+                    logits[:, :-1].reshape(-1, logits.size(-1)), input_ids[:, 1:].reshape(-1)
+                )
+            elif targets.dim() == 1:
+                loss = nn.functional.cross_entropy(logits[:, -1, :], targets)
+            else:
+                loss = nn.functional.cross_entropy(
+                    logits[:, :-1].reshape(-1, logits.size(-1)), targets[:, 1:].reshape(-1)
+                )
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
-        optimizer.step()
-
+        scaler.step(optimizer)
+        scaler.update()
         last_loss = loss.item()
 
         if step % config.log_interval == 0 or step == 1:
-            elapsed = time.time() - start_time
-            print(
-                f"Step {step:>5d}/{config.num_steps} | "
-                f"Loss: {last_loss:.4f} | "
-                f"Time: {elapsed:.1f}s"
-            )
+            print(f"Step {step:>5d}/{config.num_steps} | Loss: {last_loss:.4f} | Time: {time.time()-start:.1f}s")
 
-    total_time = time.time() - start_time
     print("-" * 50)
-    print(f"Fine-tuning complete. Final loss: {last_loss:.4f}, Time: {total_time:.1f}s")
+    print(f"Fine-tuning complete. Final loss: {last_loss:.4f}, Time: {time.time()-start:.1f}s")
 
-    # Save if requested
     if save_path:
         save_model(
             model,
@@ -246,9 +187,8 @@ def finetune(
                 "finetuned": True,
                 "num_steps": config.num_steps,
                 "final_loss": last_loss,
-                "frozen_embeddings": config.freeze_embeddings,
-                "frozen_memory": config.freeze_memory,
-                "frozen_router": config.freeze_router,
+                **{k: getattr(config, k) for k in
+                   ("freeze_embeddings", "freeze_memory", "freeze_router", "freeze_ffn")},
             },
         )
         print(f"Saved fine-tuned model to: {save_path}")
@@ -256,7 +196,7 @@ def finetune(
     return {
         "final_loss": last_loss,
         "num_steps": config.num_steps,
-        "total_time": total_time,
-        "trainable_params": param_info["trainable_params"],
-        "frozen_params": param_info["frozen_params"],
+        "total_time": time.time() - start,
+        "trainable_params": info["trainable_params"],
+        "frozen_params": info["frozen_params"],
     }

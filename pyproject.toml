@@ -4,20 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcr-attention"
-version = "2.0.5"
-description = "MCR-Attention V2.0: Multi-Scale Compressed Recurrent Attention Model for efficient language modeling with adaptive attention routing."
+version = "3.0.0"
+description = "MCR-Attention V3.0: Multi-Scale Compressed Recurrent Attention — efficient autoregressive language modeling with linear-cost multi-scale recurrent memories and adaptive attention routing."
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "AGPL-3.0-or-later"
 requires-python = ">=3.10"
 authors = [
     {name = "Gerson Fabian Buenahora Ormaza (BUEORM)", email = "dalusx64@gmail.com"},
 ]
-keywords = ["attention", "recurrent", "language-model", "transformer", "pytorch", "deep-learning", "mcr-attention", "bueorm"]
+keywords = ["attention", "recurrent", "language-model", "linear-attention", "state-space", "transformer", "pytorch", "deep-learning", "mcr-attention", "bueorm", "mamba", "rwkv"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: Other/Proprietary License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -42,6 +42,12 @@ hf = [
     "transformers>=4.35.0",
     "huggingface-hub>=0.20.0",
 ]
+notebook = [
+    "transformers>=4.35.0",
+    "datasets>=2.0",
+    "tiktoken>=0.5",
+    "matplotlib>=3.5",
+]
 all = [
     "mcr-attention[dev,benchmark,hf]",
 ]
@@ -50,6 +56,7 @@ all = [
 Homepage = "https://github.com/bueormnew/MCRA"
 Repository = "https://github.com/bueormnew/MCRA"
 Documentation = "https://github.com/bueormnew/MCRA#readme"
+Changelog = "https://github.com/bueormnew/MCRA/blob/main/CHANGELOG.md"
 Issues = "https://github.com/bueormnew/MCRA/issues"
 
 [project.scripts]

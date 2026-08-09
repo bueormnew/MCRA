@@ -1,71 +1,80 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
-# Copyright © 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 — Non-commercial use only.
-# Commercial use requires a separate written license. Contact: dalusx64@gmail.com
-"""MCR-Attention V2.0: Multi-Scale Compressed Recurrent Attention Model.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
+# Licensed under the GNU Affero General Public License v3.0 or later.
+# Commercial use is permitted under AGPL-3.0-or-later (or a compatible license).
+"""MCR-Attention V3.0: Multi-Scale Compressed Recurrent Attention Model.
 
-A PyTorch library for building, training, and deploying language models
-using multi-scale recurrent memories with adaptive attention routing.
-
-Author:  Gerson Fabian Buenahora Ormaza (BUEORM)
-License: BUEORM MCR-Attention Community & Research License v1.0
-         Non-commercial use only. See LICENSE for full terms.
-Contact: dalusx64@gmail.com
-GitHub:  https://github.com/bueormnew/MCRA
+A PyTorch library for building, training, and deploying autoregressive
+language models that replace quadratic self-attention with **K multi-scale
+linear recurrences** and a tiny **1xK attention router**. Linear cost
+everywhere: O(N) training, O(1) per-token streaming inference.
 
 Quick Start:
-    from mcr_attention import MCRAttention, MCRConfig
+    from mcr_attention import MCRConfig, MCRAttention, create_model
 
-    config = MCRConfig(vocab_size=32000, d_model=512)
-    model = MCRAttention(config)
+    model = create_model(vocab_size=32000, d_model=512, num_layers=6)
 
-    # Train
     from mcr_attention import Trainer
     from mcr_attention.api import TrainingConfig
     trainer = Trainer(model, TrainingConfig(num_steps=1000))
     trainer.fit(data_fn)
 
-    # Save/Load
     from mcr_attention import save_model, load_model
     save_model(model, "my_model/")
     model = load_model("my_model/")
 
-    # Generate
     from mcr_attention.api import generate
     tokens = generate(model, prompt=[1, 2, 3], max_tokens=100)
 
-    # HuggingFace Hub integration
-    from mcr_attention.hf import MCRAttentionForHF, push_to_hub, from_pretrained
-    push_to_hub(model, "username/my-mcr-model")
-    model = from_pretrained("username/my-mcr-model")
+Author:  Gerson Fabian Buenahora Ormaza (BUEORM)
+License: GNU AGPL-3.0-or-later
+GitHub:  https://github.com/bueormnew/MCRA
 """
 
-__version__ = "2.0.5"
+__version__ = "3.0.0"
 __author__ = "Gerson Fabian Buenahora Ormaza (BUEORM)"
 __email__ = "dalusx64@gmail.com"
-__license__ = "BUEORM MCR-Attention Community & Research License v1.0"
+__license__ = "AGPL-3.0-or-later"
 
-from mcr_attention.config import MCRAttentionConfig as MCRConfig
-from mcr_attention.model import MCRAttentionModel as MCRAttention
+from mcr_attention.config import MCRConfig, MCRAttentionConfig
+from mcr_attention.model import MCRModel, MCRAttentionModel
 from mcr_attention.api import (
+    Trainer,
+    GenerationConfig,
+    TrainingConfig,
     create_model,
     load_model,
     save_model,
-    Trainer,
-    GenerationConfig,
+    generate,
 )
+from mcr_attention.legacy import MCRAttentionModelV2
+from mcr_attention.compat import convert_v2_to_v3, migrate_v2_to_v3
+
+# Backward-friendly aliases.
+MCRAttention = MCRModel
 
 __all__ = [
     # Core
     "MCRConfig",
+    "MCRAttentionConfig",
+    "MCRModel",
+    "MCRAttentionModel",
     "MCRAttention",
-    # API
+    "MCRAttentionModelV2",
+    # Training / API
     "create_model",
     "load_model",
     "save_model",
     "Trainer",
+    "TrainingConfig",
     "GenerationConfig",
-    # HuggingFace integration (lazy — requires mcr-attention[hf])
+    "generate",
+    # Compatibility
+    "convert_v2_to_v3",
+    "migrate_v2_to_v3",
+    # HuggingFace (lazy — requires mcr-attention[hf])
+    "MCRForCausalLM",
+    "MCRPretrainedConfig",
     "MCRAttentionForHF",
     "push_to_hub",
     "from_pretrained",
@@ -77,9 +86,10 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """Lazy-load HuggingFace symbols to avoid hard dependency on transformers/huggingface-hub."""
-    _hf_exports = {"MCRAttentionForHF", "push_to_hub", "from_pretrained"}
+    """Lazy-load optional HuggingFace symbols (avoid hard transformers dependency)."""
+    _hf_exports = {"MCRForCausalLM", "MCRPretrainedConfig", "MCRAttentionForHF", "push_to_hub", "from_pretrained"}
     if name in _hf_exports:
         from mcr_attention import hf as _hf_module
+
         return getattr(_hf_module, name)
     raise AttributeError(f"module 'mcr_attention' has no attribute {name!r}")

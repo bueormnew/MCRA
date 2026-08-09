@@ -253,17 +253,19 @@ def run_training(num_steps: int = 2000, batch_size: int = 16, seq_len: int = 256
     print("SECTION 2: TRAINING")
     print("=" * 70)
 
-    # Model config
+    # Model config (V3: stacked blocks + auto hidden sizes)
     model_config = MCRAttentionConfig(
         vocab_size=VOCAB_SIZE,
         d_model=128,
         d_state=64,
         num_scales=4,
+        num_layers=4,
         scale_min=32,
         scale_factor=2,
         dropout=0.0,
         use_input_gate=True,
-        mlp_hidden=256,
+        mlp_hidden=0,
+        ffn_hidden=0,
         max_seq_len=8192,
     )
 
@@ -297,11 +299,12 @@ def run_training(num_steps: int = 2000, batch_size: int = 16, seq_len: int = 256
     start_time = time.perf_counter()
 
     for step in range(1, num_steps + 1):
-        # Generate batch
-        input_ids, targets = generate_training_batch(batch_size, seq_len, VOCAB_SIZE, "cpu")
+        # Generate batch (full sequences; the trainer auto-shifts targets so
+        # every position is a training signal).
+        input_ids, _ = generate_training_batch(batch_size, seq_len, VOCAB_SIZE, "cpu")
 
-        # Train step
-        loss = train_step(model, optimizer, input_ids, targets, train_cfg.max_grad_norm)
+        # Train step (causal multi-position cross-entropy, targets=None => auto-shift)
+        loss = train_step(model, optimizer, input_ids[:, :-1], None, train_cfg.max_grad_norm)
         losses.append(loss)
 
         # Log
@@ -355,8 +358,8 @@ def evaluate_accuracy(model: MCRAttentionModel, num_samples: int = 200,
             if rule_token is not None and seq_list[-1] == rule_token:
                 # This is a rule-triggered position
                 input_ids = seq[:-1].unsqueeze(0)  # [1, seq_len]
-                logits = model(input_ids)  # [1, vocab_size]
-                predicted = logits.argmax(dim=-1).item()
+                logits = model(input_ids)  # [1, seq_len, vocab]
+                predicted = logits[:, -1, :].argmax(dim=-1).item()
 
                 total += 1
                 if predicted == rule_token:
