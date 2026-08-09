@@ -91,35 +91,31 @@ class TestScanMask:
 
 
 class TestFastScanIsEfficient:
-    """The fast analytic scan should scale ~linearly in the model's real regime.
+    """The fast analytic scan must be correct and active in the model's regime.
 
-    Uses geometric-style small per-step decays (as produced by the model's
-    geometric decay init), which is the regime where the fast path is active.
+    Wall-clock scaling is verified by the benchmark script
+    (``benchmarks/run_benchmark.py``); here we assert deterministic properties:
+    the fast path is taken for realistic (geometric) decays and produces the
+    correct result on long sequences.
     """
-
-    def test_grows_close_to_linear(self):
-        import time
-
-        times = {}
-        for L in [1024, 4096]:
-            # small per-step decay so cumulative log-decay stays well below 700
-            ld = -torch.rand(1, L, 16) * 0.05
-            inp = torch.randn(1, L, 16)
-            for _ in range(3):
-                fast_linear_scan(ld, inp)
-            t0 = time.perf_counter()
-            for _ in range(5):
-                fast_linear_scan(ld, inp)
-            times[L] = (time.perf_counter() - t0) / 5
-        ratio = times[4096] / times[1024]
-        assert ratio < 8.0, f"fast scan scaling too steep: ratio={ratio:.2f}"
 
     def test_fast_path_active_for_geometric_decays(self):
         """Model-like decays should NOT trigger the stable fallback (cumulative
-        log-decay stays small)."""
-        L = 4096
-        ld = -torch.full((1, L, 8), 1.0 / 512.0)  # cumulative = 8, well under 700
+        log-decay stays small), and must match the sequential reference."""
+        L = 8192
+        ld = -torch.full((1, L, 8), 1.0 / 512.0)  # cumulative = 16, well under 700
         inp = torch.randn(1, L, 8)
         ref = sequential_scan(ld, inp)
         out = fast_linear_scan(ld, inp)
         assert torch.allclose(out, ref, atol=1e-4)
+
+    def test_fast_matches_reference_long_sequence(self):
+        """Correctness of the fast path on a long sequence with moderate decays."""
+        torch.manual_seed(0)
+        L = 4096
+        ld = -torch.rand(1, L, 4).abs() * 0.02  # cumulative <= ~82, fast path active
+        inp = torch.randn(1, L, 4)
+        ref = sequential_scan(ld, inp)
+        out = fast_linear_scan(ld, inp)
+        assert torch.allclose(out, ref, atol=1e-4)
+        assert torch.isfinite(out).all()
