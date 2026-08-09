@@ -1,7 +1,6 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 - Non-commercial use only.
-# Contact: dalusx64@gmail.com | GitHub: bueormnew
+# Licensed under the GNU Affero General Public License v3.0 or later.
 """Synthetic data generators for MCR-Attention benchmarks.
 
 Provides three evaluation tasks from the spec:
@@ -350,8 +349,11 @@ def evaluate_benchmark(
         input_tokens = input_tokens.to(device)
         target = target.to(device)
 
-        # Model forward: [B, seq_len] -> logits [B, vocab_size]
+        # Model forward: V3 returns [B, N, vocab] (multi-position); take the
+        # last position's prediction. V2 legacy returns [B, vocab].
         logits = model(input_tokens)
+        if logits.dim() == 3:
+            logits = logits[:, -1, :]
         predictions = logits.argmax(dim=-1)  # [B]
 
         correct = (predictions == target).sum().item()

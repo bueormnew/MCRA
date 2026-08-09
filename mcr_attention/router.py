@@ -1,12 +1,20 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 - Non-commercial use only.
-# Contact: dalusx64@gmail.com | GitHub: bueormnew
-"""Attention Router module for MCR-Attention.
+# Licensed under the GNU Affero General Public License v3.0 or later.
+"""Attention Router for MCR-Attention V3.0.
 
-Implements 1×K attention over compressed memory vectors, combining
-multi-scale recurrent memories into a single context-enriched representation.
+A **1-query x K-key** attention that combines the K multi-scale memory vectors
+into a single context vector. Applied independently at every sequence position
+during parallel training and at the current token during streaming — identical
+math in both modes.
+
+The query is formed from the concatenation of the longest-scale memory ``c_K``
+and the current representation ``x``. The router returns only the attention
+output ``z`` (after the output projection); residual connection and dropout are
+owned by the parent block so that blocks stack cleanly (pre-norm).
 """
+
+from __future__ import annotations
 
 import math
 
@@ -14,85 +22,65 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mcr_attention.config import MCRAttentionConfig
-from mcr_attention.norm import RMSNorm
+from mcr_attention.config import MCRConfig
 
 
 class AttentionRouter(nn.Module):
-    """Computes 1-query attention over K memory vectors.
+    """1-query attention over K memory vectors.
 
-    The router constructs a single query from the concatenation of the
-    last-scale memory (c_K) and the last token embedding (e_N), then
-    attends over all K memory vectors to produce a context-enriched
-    representation with a residual connection and RMSNorm.
-
-    Input:  C [B, K, d_model] — memory matrix
-            e_N [B, d_model] — last token embedding
-    Output: y [B, d_model] — context-enriched representation
+    Input (parallel):  ``C [B, N, K, d]`` memory, ``q [B, N, d]`` query.
+    Input (streaming): ``C [B, K, d]`` memory, ``q [B, d]`` query.
+    Output:            ``z [B, N, d]`` / ``z [B, d]`` attention output.
     """
 
-    def __init__(self, config: MCRAttentionConfig) -> None:
+    def __init__(self, config: MCRConfig) -> None:
         super().__init__()
-        d_model = config.d_model
+        d = config.d_model
+        self.W_q = nn.Linear(2 * d, d, bias=True)  # query from [c_K || x]
+        self.W_k = nn.Linear(d, d, bias=False)
+        self.W_v = nn.Linear(d, d, bias=False)
+        self.W_o = nn.Linear(d, d, bias=False)
+        self.scale = 1.0 / math.sqrt(d)
+        self.d_k = d
 
-        # Query projection: input is [c_K || e_N] of size 2*d_model
-        self.W_q = nn.Linear(2 * d_model, d_model, bias=True)
-
-        # Key projection applied to C
-        self.W_k = nn.Linear(d_model, d_model, bias=False)
-
-        # Value projection applied to C
-        self.W_v = nn.Linear(d_model, d_model, bias=False)
-
-        # Output projection
-        self.W_o = nn.Linear(d_model, d_model, bias=False)
-
-        # Dropout for residual path
-        self.dropout = nn.Dropout(config.dropout)
-
-        # RMSNorm for post-residual normalization
-        self.norm = RMSNorm(d_model)
-
-        # Store scaling factor
-        self.d_k = d_model
-
-    def forward(self, C: torch.Tensor, e_N: torch.Tensor) -> torch.Tensor:
-        """Compute 1×K attention over memory matrix.
+    def forward_causal(self, C: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        """Per-position 1xK attention.
 
         Args:
-            C: Memory matrix of shape [B, K, d_model].
-            e_N: Last token embedding of shape [B, d_model].
+            C: ``[B, N, K, d]`` memory matrix.
+            q: ``[B, N, d]`` query representation at each position.
 
         Returns:
-            Context-enriched representation y of shape [B, d_model].
+            ``z [B, N, d]``.
         """
-        # Extract last-scale memory c_K (the last row of C)
-        c_K = C[:, -1, :]  # [B, d_model]
+        c_K = C[:, :, -1, :]  # [B, N, d] longest-scale memory
+        q_in = torch.cat([c_K, q], dim=-1)  # [B, N, 2d]
+        Q = self.W_q(q_in)  # [B, N, d]
+        Kk = self.W_k(C)  # [B, N, K, d]
+        Vv = self.W_v(C)  # [B, N, K, d]
 
-        # Construct query input by concatenating c_K and e_N
-        q_input = torch.cat([c_K, e_N], dim=-1)  # [B, 2*d_model]
+        # scores[b,n,k] = sum_d Q[b,n,d] * Kk[b,n,k,d]
+        scores = torch.einsum("bnkd,bnd->bnk", Kk, Q) * self.scale  # [B, N, K]
+        alpha = F.softmax(scores, dim=-1)  # [B, N, K]
+        ctx = torch.einsum("bnkd,bnk->bnd", Vv, alpha)  # [B, N, d]
+        return self.W_o(ctx)  # [B, N, d]
 
-        # Project to query: q = W_q @ [c_K || e_N] + b_q
-        q = self.W_q(q_input)  # [B, d_model]
-        q = q.unsqueeze(1)  # [B, 1, d_model]
+    def step(self, C: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        """Streaming 1xK attention for the current token.
 
-        # Compute keys and values from memory matrix C
-        K_a = self.W_k(C)  # [B, K, d_model]
-        V_a = self.W_v(C)  # [B, K, d_model]
+        Args:
+            C: ``[B, K, d]`` current memory matrix.
+            q: ``[B, d]`` current representation.
 
-        # Scaled dot-product attention: α = softmax(q @ K_a^T / √d_k)
-        scores = torch.matmul(q, K_a.transpose(-2, -1)) / math.sqrt(self.d_k)  # [B, 1, K]
-        alpha = F.softmax(scores, dim=-1)  # [B, 1, K]
-
-        # Weighted combination of values
-        context = torch.matmul(alpha, V_a)  # [B, 1, d_model]
-        context = context.squeeze(1)  # [B, d_model]
-
-        # Output projection
-        z = self.W_o(context)  # [B, d_model]
-
-        # Residual connection + Dropout + RMSNorm
-        z = self.dropout(z)
-        y = self.norm(e_N + z)  # [B, d_model]
-
-        return y
+        Returns:
+            ``z [B, d]``.
+        """
+        c_K = C[:, -1, :]  # [B, d]
+        q_in = torch.cat([c_K, q], dim=-1)  # [B, 2d]
+        Q = self.W_q(q_in).unsqueeze(1)  # [B, 1, d]
+        Kk = self.W_k(C)  # [B, K, d]
+        Vv = self.W_v(C)  # [B, K, d]
+        scores = torch.bmm(Kk, Q.transpose(1, 2)).squeeze(2) * self.scale  # [B, K]
+        alpha = F.softmax(scores, dim=-1)  # [B, K]
+        ctx = torch.bmm(alpha.unsqueeze(1), Vv).squeeze(1)  # [B, d]
+        return self.W_o(ctx)  # [B, d]

@@ -1,15 +1,11 @@
-# SPDX-License-Identifier: BUEORM-MCR-CRL-1.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-# BUEORM MCR-Attention Community & Research License v1.0 - Non-commercial use only.
-# Contact: dalusx64@gmail.com | GitHub: bueormnew
-"""Command-line interface for MCR-Attention.
+# Licensed under the GNU Affero General Public License v3.0 or later.
+"""Command-line interface for MCR-Attention V3.0.
 
-Provides commands for inspecting saved models, running benchmarks,
-and generating tokens from trained models.
-
-Usage:
+Usage::
     mcr-attention info <path>
-    mcr-attention benchmark [--lengths ...] [--vocab-size N] [--d-model N]
+    mcr-attention benchmark [--lengths ...] [--vocab-size N] [--d-model N] [--layers N]
     mcr-attention generate <path> --prompt 1 2 3 [--max-tokens N] [--temperature T]
 """
 
@@ -21,114 +17,107 @@ import sys
 import time
 from pathlib import Path
 
+from mcr_attention import __version__
+
 
 def cmd_info(args: argparse.Namespace) -> None:
     """Show model info from a saved model directory."""
     path = Path(args.path)
     config_path = path / "config.json"
-
     if not config_path.exists():
         print(f"Error: No config.json found at {path}", file=sys.stderr)
         sys.exit(1)
-
     with open(config_path, "r", encoding="utf-8") as f:
         config = json.load(f)
 
+    arch = config.get("arch_version", "2.0 (inferred)")
     print(f"MCR-Attention Model: {path}")
     print("=" * 50)
-    print(f"  Version:        2.0.0")
-    print(f"  vocab_size:     {config.get('vocab_size', 'N/A')}")
-    print(f"  d_model:        {config.get('d_model', 'N/A')}")
-    print(f"  d_state:        {config.get('d_state', 'N/A')}")
-    print(f"  num_scales:     {config.get('num_scales', 'N/A')}")
-    print(f"  scale_min:      {config.get('scale_min', 'N/A')}")
-    print(f"  scale_factor:   {config.get('scale_factor', 'N/A')}")
-    print(f"  max_seq_len:    {config.get('max_seq_len', 'N/A')}")
-    print(f"  mlp_hidden:     {config.get('mlp_hidden', 'N/A')}")
-    print(f"  tie_embeddings: {config.get('tie_embeddings', 'N/A')}")
-    print(f"  dropout:        {config.get('dropout', 'N/A')}")
+    print(f"  Version:        {__version__} (saved arch: {arch})")
+    for key in ("vocab_size", "d_model", "d_state", "num_scales", "num_layers",
+                "scale_min", "scale_factor", "max_seq_len", "mlp_hidden",
+                "ffn_type", "ffn_hidden", "tie_embeddings", "use_rope", "dropout"):
+        if key in config:
+            print(f"  {key:<15}: {config[key]}")
 
-    # Check for metadata
     metadata_path = path / "metadata.json"
     if metadata_path.exists():
         with open(metadata_path, "r", encoding="utf-8") as f:
             metadata = json.load(f)
-        print()
-        print("Metadata:")
+        print("\nMetadata:")
         for k, v in metadata.items():
             print(f"  {k}: {v}")
 
-    # Check model weights file size
     weights_path = path / "model.pt"
     if weights_path.exists():
         size_mb = weights_path.stat().st_size / (1024 * 1024)
-        print()
-        print(f"  Weights file:   {size_mb:.2f} MB")
+        print(f"\n  Weights file: {size_mb:.2f} MB")
 
-    # Estimate parameter count
     if "vocab_size" in config and "d_model" in config:
-        import torch
-        from mcr_attention.config import MCRAttentionConfig
-        from mcr_attention.model import MCRAttentionModel
+        from mcr_attention.api import load_model
 
-        cfg = MCRAttentionConfig(**config)
-        model = MCRAttentionModel(cfg)
+        model = load_model(str(path))
         num_params = sum(p.numel() for p in model.parameters())
-        print(f"  Parameters:     {num_params:,}")
+        print(f"  Parameters:    {num_params:,}")
 
 
 def cmd_benchmark(args: argparse.Namespace) -> None:
     """Run speed benchmark across different sequence lengths."""
     import torch
-    from mcr_attention.config import MCRAttentionConfig
-    from mcr_attention.model import MCRAttentionModel
+    from mcr_attention.config import MCRConfig
+    from mcr_attention.model import MCRModel
 
-    config = MCRAttentionConfig(
+    config = MCRConfig(
         vocab_size=args.vocab_size,
         d_model=args.d_model,
-        d_state=args.d_model // 4,
+        d_state=max(8, args.d_model // 4),
         num_scales=4,
+        num_layers=args.layers,
         scale_min=16,
         scale_factor=2,
         dropout=0.0,
-        mlp_hidden=args.d_model * 4,
+        mlp_hidden=0,
+        ffn_hidden=0,
         max_seq_len=max(args.lengths) + 1,
     )
-
-    model = MCRAttentionModel(config)
-    model.eval()
-
+    model = MCRModel(config).eval()
     num_params = sum(p.numel() for p in model.parameters())
-    print(f"MCR-Attention Benchmark")
-    print(f"  d_model={args.d_model}, vocab_size={args.vocab_size}")
+
+    print("MCR-Attention V3.0 Benchmark")
+    print(f"  d_model={args.d_model}, vocab_size={args.vocab_size}, layers={args.num_layers}")
     print(f"  Parameters: {num_params:,}")
-    print("=" * 60)
-    print(f"{'Length':>8} | {'Time (ms)':>10} | {'Tokens/sec':>12} | {'Memory (MB)':>12}")
-    print("-" * 60)
+    print("=" * 64)
+    print(f"{'Length':>8} | {'Parallel (ms)':>13} | {'Tok/s (parallel)':>17} | {'Stream ms/tok':>14}")
+    print("-" * 64)
 
     for length in args.lengths:
         token_ids = torch.randint(0, args.vocab_size, (1, length))
-
-        # Warmup
         with torch.no_grad():
-            _ = model(token_ids)
-
-        # Timed run
-        num_runs = 10
+            _ = model(token_ids)  # warmup
+            for _ in range(2):
+                _ = model(token_ids)
+        num_runs = 5
         start = time.perf_counter()
         with torch.no_grad():
             for _ in range(num_runs):
                 _ = model(token_ids)
-        elapsed = (time.perf_counter() - start) / num_runs * 1000  # ms
+        par_ms = (time.perf_counter() - start) / num_runs * 1000
+        tok_s = length / (par_ms / 1000)
 
-        tokens_per_sec = length / (elapsed / 1000)
+        # streaming ms/token
+        states = model.init_stream_states(1)
+        tok = torch.tensor([[1]])
+        for p in range(min(8, length)):
+            _, states = model.stream_step(tok, states, p)
+        n_stream = min(length, 256)
+        start = time.perf_counter()
+        with torch.no_grad():
+            for p in range(n_stream):
+                _, states = model.stream_step(tok, states, p)
+        stream_ms = (time.perf_counter() - start) / n_stream * 1000
 
-        # Rough memory estimate
-        mem_mb = torch.cuda.max_memory_allocated() / 1e6 if torch.cuda.is_available() else 0.0
-
-        print(f"{length:>8} | {elapsed:>10.2f} | {tokens_per_sec:>12.0f} | {mem_mb:>12.2f}")
-
-    print("-" * 60)
+        print(f"{length:>8} | {par_ms:>13.2f} | {tok_s:>17.0f} | {stream_ms:>14.3f}")
+    print("-" * 64)
     print("Done.")
 
 
@@ -137,86 +126,46 @@ def cmd_generate(args: argparse.Namespace) -> None:
     from mcr_attention.api import load_model, generate, GenerationConfig
 
     model = load_model(args.path, device="auto")
-
     config = GenerationConfig(
-        max_tokens=args.max_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        top_p=args.top_p,
+        max_tokens=args.max_tokens, temperature=args.temperature,
+        top_k=args.top_k, top_p=args.top_p,
     )
-
     print(f"Prompt tokens: {args.prompt}")
-    print(f"Generating {args.max_tokens} tokens (temp={args.temperature})...")
-    print()
-
+    print(f"Generating {args.max_tokens} tokens (temp={args.temperature})...\n")
     tokens = generate(model, prompt=args.prompt, config=config)
-
     print(f"Generated tokens: {tokens}")
     print(f"Total length: {len(args.prompt) + len(tokens)}")
 
 
 def main() -> None:
-    """Main entry point for the MCR-Attention CLI."""
     parser = argparse.ArgumentParser(
         prog="mcr-attention",
-        description="MCR-Attention V2.0 — Multi-Scale Compressed Recurrent Attention",
+        description=f"MCR-Attention V{__version__} — Multi-Scale Compressed Recurrent Attention",
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    # mcr-attention info
     info_parser = subparsers.add_parser("info", help="Show model info")
     info_parser.add_argument("path", help="Path to saved model directory")
 
-    # mcr-attention benchmark
     bench_parser = subparsers.add_parser("benchmark", help="Run speed benchmark")
-    bench_parser.add_argument(
-        "--lengths",
-        nargs="+",
-        type=int,
-        default=[32, 128, 512, 2048, 8192],
-        help="Sequence lengths to benchmark",
-    )
-    bench_parser.add_argument(
-        "--vocab-size", type=int, default=64, help="Vocabulary size"
-    )
-    bench_parser.add_argument(
-        "--d-model", type=int, default=128, help="Model dimension"
-    )
+    bench_parser.add_argument("--lengths", nargs="+", type=int, default=[32, 128, 512, 2048, 8192])
+    bench_parser.add_argument("--vocab-size", type=int, default=64)
+    bench_parser.add_argument("--d-model", type=int, default=128)
+    bench_parser.add_argument("--layers", type=int, default=2)
 
-    # mcr-attention generate
     gen_parser = subparsers.add_parser("generate", help="Generate from model")
     gen_parser.add_argument("path", help="Path to saved model directory")
-    gen_parser.add_argument(
-        "--prompt", nargs="+", type=int, required=True, help="Prompt token IDs"
-    )
-    gen_parser.add_argument(
-        "--max-tokens", type=int, default=100, help="Max tokens to generate"
-    )
-    gen_parser.add_argument(
-        "--temperature", type=float, default=1.0, help="Sampling temperature"
-    )
-    gen_parser.add_argument(
-        "--top-k", type=int, default=0, help="Top-k filtering (0=disabled)"
-    )
-    gen_parser.add_argument(
-        "--top-p", type=float, default=1.0, help="Top-p nucleus sampling (1.0=disabled)"
-    )
+    gen_parser.add_argument("--prompt", nargs="+", type=int, required=True)
+    gen_parser.add_argument("--max-tokens", type=int, default=100)
+    gen_parser.add_argument("--temperature", type=float, default=1.0)
+    gen_parser.add_argument("--top-k", type=int, default=0)
+    gen_parser.add_argument("--top-p", type=float, default=1.0)
 
     args = parser.parse_args()
-
     if args.command is None:
         parser.print_help()
         sys.exit(0)
-
-    if args.command == "info":
-        cmd_info(args)
-    elif args.command == "benchmark":
-        cmd_benchmark(args)
-    elif args.command == "generate":
-        cmd_generate(args)
-    else:
-        parser.print_help()
-        sys.exit(1)
+    {"info": cmd_info, "benchmark": cmd_benchmark, "generate": cmd_generate}[args.command](args)
 
 
 if __name__ == "__main__":

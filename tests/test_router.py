@@ -1,258 +1,95 @@
-"""Tests for AttentionRouter module."""
+"""Tests for the V3 AttentionRouter (1xK attention, per-position and streaming)."""
 
 import math
 
-import torch
 import pytest
+import torch
+import torch.nn.functional as F
 
-from mcr_attention.config import MCRAttentionConfig
+from mcr_attention.config import MCRConfig
 from mcr_attention.router import AttentionRouter
 
 
 @pytest.fixture
 def router_config():
-    """Config suitable for testing the router."""
-    return MCRAttentionConfig(
-        vocab_size=256,
-        d_model=64,
-        d_state=32,
-        num_scales=4,
-        scale_min=4,
-        scale_factor=2,
-        dropout=0.0,
-        use_input_gate=True,
-        mlp_hidden=128,
-        max_seq_len=64,
+    return MCRConfig(
+        vocab_size=256, d_model=64, d_state=32, num_scales=4, num_layers=1,
+        scale_min=8, scale_factor=2, dropout=0.0, mlp_hidden=0, ffn_hidden=0, max_seq_len=64,
     )
 
 
 @pytest.fixture
 def router(router_config):
-    """Create an AttentionRouter instance."""
     return AttentionRouter(router_config)
 
 
-class TestAttentionRouterShape:
-    """Tests for output shapes of the AttentionRouter."""
+class TestRouterCausal:
+    def test_forward_causal_shape(self, router, router_config):
+        B, N, K, d = 2, 16, router_config.num_scales, router_config.d_model
+        C = torch.randn(B, N, K, d)
+        q = torch.randn(B, N, d)
+        assert router.forward_causal(C, q).shape == (B, N, d)
 
-    def test_output_shape(self, router, router_config):
-        """Output should be [B, d_model]."""
+    def test_step_shape(self, router, router_config):
         B, K, d = 2, router_config.num_scales, router_config.d_model
         C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-        y = router(C, e_N)
-        assert y.shape == (B, d)
+        q = torch.randn(B, d)
+        assert router.step(C, q).shape == (B, d)
 
-    def test_output_shape_single_batch(self, router, router_config):
-        """Should work with batch size 1."""
-        K, d = router_config.num_scales, router_config.d_model
-        C = torch.randn(1, K, d)
-        e_N = torch.randn(1, d)
-        y = router(C, e_N)
-        assert y.shape == (1, d)
-
-    def test_output_shape_large_batch(self, router, router_config):
-        """Should work with larger batch sizes."""
-        B, K, d = 16, router_config.num_scales, router_config.d_model
+    def test_step_matches_causal_single_position(self, router, router_config):
+        """Streaming step at one position == causal forward at N=1."""
+        B, K, d = 1, router_config.num_scales, router_config.d_model
         C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-        y = router(C, e_N)
-        assert y.shape == (B, d)
+        q = torch.randn(B, d)
+        z_step = router.step(C, q)
+        z_causal = router.forward_causal(C.unsqueeze(1), q.unsqueeze(1)).squeeze(1)
+        assert torch.allclose(z_step, z_causal, atol=1e-5)
 
 
-class TestAttentionRouterWeights:
-    """Tests for attention weight properties."""
-
+class TestRouterAttentionMath:
     def test_attention_weights_sum_to_one(self, router, router_config):
-        """Attention weights α should sum to 1.0 along K dimension."""
         B, K, d = 3, router_config.num_scales, router_config.d_model
         C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-
-        # Extract intermediate attention weights manually
+        q = torch.randn(B, d)
         c_K = C[:, -1, :]
-        q_input = torch.cat([c_K, e_N], dim=-1)
-        q = router.W_q(q_input).unsqueeze(1)
-        K_a = router.W_k(C)
-        scores = torch.matmul(q, K_a.transpose(-2, -1)) / math.sqrt(router.d_k)
-        alpha = torch.softmax(scores, dim=-1)
+        Q = router.W_q(torch.cat([c_K, q], -1))
+        scores = (router.W_k(C) * Q.unsqueeze(1)).sum(-1) * router.scale
+        alpha = F.softmax(scores, dim=-1)
+        assert torch.allclose(alpha.sum(-1), torch.ones(B), atol=1e-6)
 
-        # α should sum to 1 along K dimension
-        alpha_sum = alpha.sum(dim=-1)
-        assert torch.allclose(alpha_sum, torch.ones_like(alpha_sum), atol=1e-6)
-
-    def test_attention_weights_shape_is_1xK(self, router, router_config):
-        """Attention weights should have shape [B, 1, K] — never K×K."""
+    def test_weights_non_negative(self, router, router_config):
         B, K, d = 2, router_config.num_scales, router_config.d_model
         C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-
-        # Extract intermediate attention weights
+        q = torch.randn(B, d)
         c_K = C[:, -1, :]
-        q_input = torch.cat([c_K, e_N], dim=-1)
-        q = router.W_q(q_input).unsqueeze(1)
-        K_a = router.W_k(C)
-        scores = torch.matmul(q, K_a.transpose(-2, -1)) / math.sqrt(router.d_k)
-        alpha = torch.softmax(scores, dim=-1)
-
-        assert alpha.shape == (B, 1, K)
-
-    def test_attention_weights_non_negative(self, router, router_config):
-        """Softmax output should always be non-negative."""
-        B, K, d = 2, router_config.num_scales, router_config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-
-        c_K = C[:, -1, :]
-        q_input = torch.cat([c_K, e_N], dim=-1)
-        q = router.W_q(q_input).unsqueeze(1)
-        K_a = router.W_k(C)
-        scores = torch.matmul(q, K_a.transpose(-2, -1)) / math.sqrt(router.d_k)
-        alpha = torch.softmax(scores, dim=-1)
-
+        Q = router.W_q(torch.cat([c_K, q], -1))
+        scores = (router.W_k(C) * Q.unsqueeze(1)).sum(-1) * router.scale
+        alpha = F.softmax(scores, dim=-1)
         assert (alpha >= 0).all()
 
-
-class TestAttentionRouterResidual:
-    """Tests for the residual connection and normalization."""
-
-    def test_residual_connection_effect(self, router_config):
-        """Output should differ from e_N (residual adds information)."""
-        router = AttentionRouter(router_config)
-        router.eval()
-        B, K, d = 2, router_config.num_scales, router_config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-        y = router(C, e_N)
-        # y should not equal e_N exactly (z adds information)
-        assert not torch.allclose(y, e_N, atol=1e-6)
-
-    def test_deterministic_in_eval_mode(self, router_config):
-        """In eval mode (no dropout), output should be deterministic."""
-        router = AttentionRouter(router_config)
-        router.eval()
-        B, K, d = 2, router_config.num_scales, router_config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-        y1 = router(C, e_N)
-        y2 = router(C, e_N)
-        assert torch.allclose(y1, y2)
+    def test_decays_in_zero_one_when_initialized(self, router_config):
+        """Larger nominal scale => weaker decay => larger a (longer memory)."""
+        from mcr_attention.memory import _geometric_lambda
+        import torch.nn.functional as Fn
+        a_short = torch.exp(-Fn.softplus(torch.tensor(_geometric_lambda(8))))
+        a_long = torch.exp(-Fn.softplus(torch.tensor(_geometric_lambda(128))))
+        assert a_long > a_short  # long scale retains more
+        assert 0.0 < a_short < 1.0 and 0.0 < a_long < 1.0
 
 
-class TestAttentionRouterGradients:
-    """Tests for gradient flow through the router."""
-
-    def test_gradients_flow_to_inputs(self, router, router_config):
-        """Gradients should flow back to both C and e_N."""
-        B, K, d = 2, router_config.num_scales, router_config.d_model
-        C = torch.randn(B, K, d, requires_grad=True)
-        e_N = torch.randn(B, d, requires_grad=True)
-        y = router(C, e_N)
-        loss = y.sum()
-        loss.backward()
-        assert C.grad is not None
-        assert e_N.grad is not None
-
-    def test_gradients_flow_to_parameters(self, router, router_config):
-        """Gradients should flow to all weight parameters."""
-        B, K, d = 2, router_config.num_scales, router_config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-        y = router(C, e_N)
-        loss = y.sum()
-        loss.backward()
-
+class TestRouterGradients:
+    def test_gradients_flow(self, router, router_config):
+        B, N, K, d = 2, 8, router_config.num_scales, router_config.d_model
+        C = torch.randn(B, N, K, d, requires_grad=True)
+        q = torch.randn(B, N, d, requires_grad=True)
+        router.forward_causal(C, q).sum().backward()
+        assert C.grad is not None and q.grad is not None
         assert router.W_q.weight.grad is not None
-        assert router.W_q.bias.grad is not None
         assert router.W_k.weight.grad is not None
         assert router.W_v.weight.grad is not None
         assert router.W_o.weight.grad is not None
-        assert router.norm.weight.grad is not None
 
-
-class TestAttentionRouterParameters:
-    """Tests for parameter shapes and configuration."""
-
-    def test_query_weight_shape(self, router, router_config):
-        """W_q should be [d_model, 2*d_model] (nn.Linear convention is transposed)."""
-        d = router_config.d_model
-        assert router.W_q.weight.shape == (d, 2 * d)
-
-    def test_query_bias_shape(self, router, router_config):
-        """b_q should be [d_model]."""
-        d = router_config.d_model
-        assert router.W_q.bias.shape == (d,)
-
-    def test_key_weight_shape(self, router, router_config):
-        """W_k should be [d_model, d_model]."""
-        d = router_config.d_model
-        assert router.W_k.weight.shape == (d, d)
-
-    def test_value_weight_shape(self, router, router_config):
-        """W_v should be [d_model, d_model]."""
-        d = router_config.d_model
-        assert router.W_v.weight.shape == (d, d)
-
-    def test_output_weight_shape(self, router, router_config):
-        """W_o should be [d_model, d_model]."""
-        d = router_config.d_model
-        assert router.W_o.weight.shape == (d, d)
-
-    def test_no_bias_on_keys_values_output(self, router):
-        """W_k, W_v, W_o should not have bias."""
-        assert router.W_k.bias is None
-        assert router.W_v.bias is None
-        assert router.W_o.bias is None
-
-
-class TestAttentionRouterDropout:
-    """Tests for dropout behavior."""
-
-    def test_dropout_active_in_train_mode(self):
-        """With high dropout, outputs should vary between forward passes in train mode."""
-        config = MCRAttentionConfig(
-            vocab_size=256,
-            d_model=64,
-            d_state=32,
-            num_scales=4,
-            scale_min=4,
-            scale_factor=2,
-            dropout=0.5,
-            use_input_gate=True,
-            mlp_hidden=128,
-            max_seq_len=64,
-        )
-        router = AttentionRouter(config)
-        router.train()
-        B, K, d = 2, config.num_scales, config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-
-        # Multiple forward passes should differ due to dropout
-        results = [router(C, e_N) for _ in range(10)]
-        all_same = all(torch.allclose(results[0], r) for r in results[1:])
-        assert not all_same, "Dropout should cause variance in train mode"
-
-    def test_no_dropout_in_eval_mode(self):
-        """In eval mode, dropout should be disabled regardless of config."""
-        config = MCRAttentionConfig(
-            vocab_size=256,
-            d_model=64,
-            d_state=32,
-            num_scales=4,
-            scale_min=4,
-            scale_factor=2,
-            dropout=0.5,
-            use_input_gate=True,
-            mlp_hidden=128,
-            max_seq_len=64,
-        )
-        router = AttentionRouter(config)
-        router.eval()
-        B, K, d = 2, config.num_scales, config.d_model
-        C = torch.randn(B, K, d)
-        e_N = torch.randn(B, d)
-
-        y1 = router(C, e_N)
-        y2 = router(C, e_N)
-        assert torch.allclose(y1, y2)
+    def test_no_internal_norm_or_bias_on_kv(self, router):
+        # V3 router returns z only; norm/residual live in the block.
+        assert not hasattr(router, "norm")
+        assert router.W_k.bias is None and router.W_v.bias is None and router.W_o.bias is None
