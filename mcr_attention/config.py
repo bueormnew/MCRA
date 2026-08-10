@@ -64,6 +64,10 @@ class MCRConfig:
     mlp_hidden: int = 2048
     max_seq_len: int = 32768
     arch_version: str = "3.0.0"
+    # --- V3.1 efficiency additions (backward compatible, default off/512) ---
+    gradient_checkpointing: bool = False  # trade compute for memory per block
+    scan_chunk_size: int = 512  # 0/None = no chunking; 512 is T4-safe for L=2048
+    use_gradient_checkpointing: bool = False  # alias for HF compat
 
     def __post_init__(self) -> None:
         """Validate configuration parameters after initialization."""
@@ -91,6 +95,13 @@ class MCRConfig:
             raise ValueError(f"mlp_hidden must be a non-negative integer (0=auto), got {self.mlp_hidden}")
         if not isinstance(self.max_seq_len, int) or self.max_seq_len < 1:
             raise ValueError(f"max_seq_len must be a positive integer, got {self.max_seq_len}")
+        # Normalize efficiency aliases
+        if getattr(self, "use_gradient_checkpointing", False):
+            self.gradient_checkpointing = True
+        if self.scan_chunk_size is not None and self.scan_chunk_size < 0:
+            raise ValueError(f"scan_chunk_size must be >=0 or None, got {self.scan_chunk_size}")
+        if self.scan_chunk_size == 0:
+            self.scan_chunk_size = None
 
     @property
     def scale_lengths(self) -> list[int]:

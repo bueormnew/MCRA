@@ -15,12 +15,17 @@ model learns is what it does at generation time.
 Complexity (mission preserved):
     Training  (parallel scan + router + FFN per block): O(N) time, O(N) memory
     Streaming (single recurrence step per block):       O(1) per token, O(layers*K*d_state) state
+
+Gradient checkpointing (``config.gradient_checkpointing=True``) trades ~20%
+extra compute for ~40% memory saving by recomputing block activations on
+backward — essential for B=2, L=2048, 50M params on a 14 GiB T4.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint as _ckpt
 
 from mcr_attention.block import MCRBlock
 from mcr_attention.config import MCRConfig
@@ -76,8 +81,14 @@ class MCRModel(nn.Module):
             token ``t+1``.
         """
         x = self.embedding(token_ids, offset=0)  # [B, N, d]
+        use_ckpt = getattr(self.config, "gradient_checkpointing", False) or getattr(self.config, "use_gradient_checkpointing", False)
         for block in self.blocks:
-            x = block.forward_causal(x, mask)
+            if use_ckpt and self.training:
+                # Checkpoint per block to cut activation memory ~40% at ~20% time cost.
+                # use_reentrant=False is safe and more memory-efficient.
+                x = _ckpt.checkpoint(block.forward_causal, x, mask, use_reentrant=False)
+            else:
+                x = block.forward_causal(x, mask)
         x = self.norm_f(x)
         return self.head(x)  # [B, N, vocab]
 
