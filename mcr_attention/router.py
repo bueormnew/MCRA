@@ -12,10 +12,6 @@ The query is formed from the concatenation of the longest-scale memory ``c_K``
 and the current representation ``x``. The router returns only the attention
 output ``z`` (after the output projection); residual connection and dropout are
 owned by the parent block so that blocks stack cleanly (pre-norm).
-
-Memory-efficient forward: instead of materializing ``Kk [B,N,K,d]`` and
-``Vv [B,N,K,d]`` (235 MiB each for B=8,N=2048,K=8,d=448), loops over K scales
-with ``[B,N,d]`` slices — ~30 MiB per iteration, ~400 MiB saving per block.
 """
 
 from __future__ import annotations
@@ -48,7 +44,7 @@ class AttentionRouter(nn.Module):
         self.d_k = d
 
     def forward_causal(self, C: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-        """Per-position 1xK attention — memory-efficient K-loop.
+        """Per-position 1xK attention.
 
         Args:
             C: ``[B, N, K, d]`` memory matrix.
@@ -57,31 +53,16 @@ class AttentionRouter(nn.Module):
         Returns:
             ``z [B, N, d]``.
         """
-        B, N, K, d = C.shape
-        c_K = C[:, :, -1, :]  # [B, N, d] longest-scale memory (view)
+        c_K = C[:, :, -1, :]  # [B, N, d] longest-scale memory
         q_in = torch.cat([c_K, q], dim=-1)  # [B, N, 2d]
-        Q = self.W_q(q_in)  # [B, N, d]  ~ 29 MiB for B=8,N=2048,d=448 fp16
+        Q = self.W_q(q_in)  # [B, N, d]
+        Kk = self.W_k(C)  # [B, N, K, d]
+        Vv = self.W_v(C)  # [B, N, K, d]
 
-        # Compute scores per scale sequentially to avoid [B,N,K,d] intermediates.
-        # scores [B,N,K] is tiny (~0.5 MiB).
-        scores = torch.empty(B, N, K, device=C.device, dtype=C.dtype)
-        for k in range(K):
-            Ck = C[:, :, k, :]  # [B,N,d] view
-            Kk = self.W_k(Ck)  # [B,N,d] ~29 MiB temp, freed each iter
-            # dot: sum_d Q * Kk
-            scores[:, :, k] = (Q * Kk).sum(dim=-1) * self.scale
-
+        # scores[b,n,k] = sum_d Q[b,n,d] * Kk[b,n,k,d]
+        scores = torch.einsum("bnkd,bnd->bnk", Kk, Q) * self.scale  # [B, N, K]
         alpha = F.softmax(scores, dim=-1)  # [B, N, K]
-
-        # Weighted sum of V's — also per-scale to avoid materializing Vv[K].
-        ctx = torch.zeros(B, N, d, device=C.device, dtype=C.dtype)
-        for k in range(K):
-            Ck = C[:, :, k, :]
-            Vv = self.W_v(Ck)  # [B,N,d]
-            # alpha[:,:,k] [B,N] -> [B,N,1] broadcast
-            # Use in-place add to keep peak low.
-            ctx.add_(alpha[:, :, k].unsqueeze(-1) * Vv)
-
+        ctx = torch.einsum("bnkd,bnk->bnd", Vv, alpha)  # [B, N, d]
         return self.W_o(ctx)  # [B, N, d]
 
     def step(self, C: torch.Tensor, q: torch.Tensor) -> torch.Tensor:

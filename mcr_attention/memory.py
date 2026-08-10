@@ -53,8 +53,6 @@ class RecurrentScale(nn.Module):
         self.d_state = config.d_state
         self.scale_length = scale_length
         self.use_input_gate = config.use_input_gate
-        # Chunk size for the scan — taken from config for T4 memory safety.
-        self.scan_chunk_size = getattr(config, "scan_chunk_size", 512)
 
         # Learnable decay: a = exp(-softplus(lambda)) in (0, 1).
         lambda_param = nn.Parameter(torch.zeros(config.d_state))
@@ -87,11 +85,8 @@ class RecurrentScale(nn.Module):
         projected = self.B_matrix(x)  # [B, N, d_state]
         if self.use_input_gate:
             projected = projected * torch.sigmoid(self.gate_proj(x))
-        # Expand log decay without extra allocation where possible: parallel_scan
-        # handles chunked memory, so expanding to [B,N,D] is chunked internally.
-        # Use expand which is a view (no copy) before .double() inside scan.
         log_decays = log_a.view(1, 1, -1).expand(B, N, -1)
-        hiddens = parallel_scan(log_decays, projected, mask, chunk_size=self.scan_chunk_size)  # [B, N, d_state]
+        hiddens = parallel_scan(log_decays, projected, mask)  # [B, N, d_state]
         return self.out_proj(hiddens)  # [B, N, d_model]
 
     def step(self, e_t: torch.Tensor, h_prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -132,17 +127,10 @@ class MultiScaleMemory(nn.Module):
         """Return memory vectors at ALL positions for every scale.
 
         Returns:
-            ``[B, N, K, d_model]`` — memory-efficient allocation (no list+stack
-            duplication): allocates final tensor once and fills per scale.
+            ``[B, N, K, d_model]``.
         """
-        B, N, _ = x.shape
-        # Allocate output once — avoids list([B,N,d] *K) + stack duplicate (~2x)
-        # Use dtype/device from x (correct under autocast fp16).
-        out = torch.empty(B, N, self.num_scales, self.config.d_model, device=x.device, dtype=x.dtype)
-        for idx, scale in enumerate(self.scales):
-            # Each scale's output is [B,N,d_model]; copy into slice then free temp.
-            out[:, :, idx, :] = scale.forward_causal(x, mask)
-        return out  # [B, N, K, d_model]
+        outputs = [scale.forward_causal(x, mask) for scale in self.scales]
+        return torch.stack(outputs, dim=2)  # [B, N, K, d_model]
 
     def step(
         self, e_t: torch.Tensor, states: list[torch.Tensor]
