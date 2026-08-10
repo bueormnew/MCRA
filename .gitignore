@@ -33,3 +33,9 @@ results/
 
 # Kiro specs (development only)
 .kiro/
+
+# Benchmark / verification artifacts
+benchmarks/_verify_results.json
+tokens.bin
+checkpoints/
+mcr-v3-es-50m/
