@@ -4,6 +4,78 @@ All notable changes to **MCR-Attention** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.0.0] — 2026-08-11
+
+V4 keeps the V3 architecture and its math (multi-scale linear recurrences +
+1×K attention router, train == inference, unbounded soft windows) and makes it
+faster, unbounded in context, and fully tooled. **V3 checkpoints load
+automatically with identical math** (pure weight reshape); V2 checkpoints keep
+loading bit-exact.
+
+### Added
+- **Unbounded context.** `MCRModel.forward_chunked(token_ids, chunk_size)`
+  processes sequences of any length with bounded peak memory, carrying the
+  recurrent states chunk-to-chunk. It computes the same recurrence as
+  `forward` on the whole sequence. Streaming generation was already O(1) per
+  token; RoPE offsets are unbounded.
+- **Hierarchical chunked scan** (`scan.py`): O(N) fp32 scan built from
+  per-chunk local scans (shifted-prefix closed form with an automatic robust
+  fallback) + a tiny carry scan over chunks. Supports an explicit
+  `initial_state`/`final_state`, making long-context chunking exact. ~2x
+  faster than the V3 float64 `cumsum` on CPU, and avoids the crippled float64
+  rate on GPU (the dominant training-time win for the notebooks).
+- **Batched multi-scale memory** (`memory.py`): all K scales share stacked
+  `[K, ...]` weight tensors; projections run as one einsum and the scan runs
+  once over `[K·B, N, d_state]` instead of K separate scans. New config
+  `memory_impl="auto"` (batched on CUDA, per-scale loop on CPU).
+- **Fused SwiGLU** (`feedforward.py`): gate + up projections merged into a
+  single `[2h, d]` linear (halves the FFN GEMM count; math identical).
+- **Real HF streaming.** `MCRForCausalLM` now exposes the recurrent states as
+  a transformers `MCRCache`, so `model.generate(...)` streams O(1) per token
+  instead of re-running the parallel forward every step. Inherits
+  `GenerationMixin` (required by transformers ≥ 4.50).
+- **Speed-comparison benchmark** (`benchmarks/bench_speed.py`): V4 default
+  vs V3-style internals on identical weights.
+- **Real training example** (`examples/train_spanish_mini.py`): end-to-end
+  char-level LM training on Spanish public-domain text (Cervantes) — loss
+  drops far below chance and the model generates text; runs on CPU in minutes.
+
+### Changed
+- `MCRModel` state dict layout: memory parameters are now stacked per scale
+  (`blocks.{i}.memory.{lambda_param,B_weight,gate_weight,gate_bias,out_weight}`
+  with a `[K, ...]` leading axis) and the SwiGLU is `ffn.w_gu` + `ffn.w_down`.
+  `load_model` transparently migrates V3 checkpoints; `convert_v3_to_v4`
+  materializes the migration; `convert_v2_to_v4` replaces `convert_v2_to_v3`
+  (kept as alias).
+- Streaming states are now flat: one `[K, B, d_state]` tensor per layer
+  (was: a Python list per scale). `_states_to_device`, `generate`, CLI and
+  benchmarks updated accordingly.
+- `parallel_scan` returns `(hiddens, final_state)` and honors
+  `chunk_size`/`initial_state`; `fast_linear_scan` gained `initial_state`.
+- RMSNorm no longer copies to float32 when the input is already fp32.
+- `max_seq_len` is informational only (nothing bounds context in V4).
+- Version tag: `MCRConfig.arch_version` default `"4.0.0"`.
+
+### Fixed
+- **CLI bug:** `mcr-attention benchmark` crashed with
+  `AttributeError: 'Namespace' object has no attribute 'num_layers'` — fixed.
+- **Silent embedding-tie footgun:** `tie_embeddings=True` with
+  `mlp_hidden != d_model` now emits a `UserWarning` instead of silently not
+  tying.
+- **HF `generate` was quadratic** (re-scored the prompt per token) — now
+  streams via the recurrent cache.
+- `run_experiment.py` labels said "V2.0" while running the V3/V4 engine —
+  updated to V4.
+
+### Tests
+- 116 tests (was 104): chunked scan correctness (all chunk sizes, masks,
+  initial states, chained chunks, strong-decay robustness, gradients),
+  state-carry memory, `forward_chunked` == `forward`, V3 checkpoint
+  auto-migration math-identity, V3→V4 conversion, updated streaming state
+  layout.
+
+---
+
 ## [3.0.0] — 2026-08-09
 
 A major rewrite that keeps MCRA's mission — **linear cost everywhere (O(N)

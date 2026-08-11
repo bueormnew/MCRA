@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-"""Exhaustive training verification: V2 (legacy) vs V3.
+"""Exhaustive training verification: V2 (legacy) vs V4.
 
 Two fair, apples-to-apples comparisons:
 1. **Learnable LM task** (Markov chain): both architectures must learn next-token
@@ -130,7 +130,7 @@ def main():
                   dropout=0.0, use_input_gate=True, mlp_hidden=192, max_seq_len=256)
 
     print("=" * 72)
-    print("TRAINING VERIFICATION — V2 (legacy) vs V3   (label_smoothing=%.2f)" % LABEL_SMOOTH)
+    print("TRAINING VERIFICATION — V2 (legacy) vs V4   (label_smoothing=%.2f)" % LABEL_SMOOTH)
     print("=" * 72)
 
     # ── Task 1: learnable Markov LM ──────────────────────────────────────────
@@ -161,10 +161,10 @@ def main():
     v3 = MCRModel(MCRConfig(vocab_size=MVOCAB, num_layers=3, ffn_hidden=256,
                             **common)).to(device)
     v2p, v3p = (sum(p.numel() for p in m.parameters()) for m in (v2, v3))
-    print(f"  V2 params {v2p:,}  |  V3 params {v3p:,}")
+    print(f"  V2 params {v2p:,}  |  V4 params {v3p:,}")
     print("  [V2]"); h2m = train(v2, False, mbatch, meval, args.steps, args.bs, args.lr,
                                 args.warmup, args.log_every, device)
-    print("  [V3]"); h3m = train(v3, True, mbatch, meval, args.steps, args.bs, args.lr,
+    print("  [V4]"); h3m = train(v3, True, mbatch, meval, args.steps, args.bs, args.lr,
                                 args.warmup, args.log_every, device)
     v2_held, v3_held = h2m[-1]["held"], h3m[-1]["held"]
 
@@ -190,7 +190,7 @@ def main():
                              **common)).to(device)
     print("  [V2]"); h2r = train(v2r, False, rbatch, reval, args.steps, args.bs, args.lr,
                                 args.warmup, args.log_every, device)
-    print("  [V3]"); h3r = train(v3r, True, rbatch, reval, args.steps, args.bs, args.lr,
+    print("  [V4]"); h3r = train(v3r, True, rbatch, reval, args.steps, args.bs, args.lr,
                                 args.warmup, args.log_every, device)
     chance = 1.0 / N_VALS
 
@@ -201,22 +201,22 @@ def main():
     print("-" * 72)
     print(f"  Task 1 (Markov LM) — lower is better (entropy floor = {floor:.3f}):")
     print(f"     V2 held-out CE: {v2_held:.3f}   ({(v2_held/floor-1)*100:+.0f}% vs floor)")
-    print(f"     V3 held-out CE: {v3_held:.3f}   ({(v3_held/floor-1)*100:+.0f}% vs floor)")
+    print(f"     V4 held-out CE: {v3_held:.3f}   ({(v3_held/floor-1)*100:+.0f}% vs floor)")
     print(f"  Task 2 (recall acc) — higher is better (chance {chance:.3f}):")
-    print(f"     V2: {h2r[-1]['acc']:.3f}   |   V3: {h3r[-1]['acc']:.3f}")
+    print(f"     V2: {h2r[-1]['acc']:.3f}   |   V4: {h3r[-1]['acc']:.3f}")
     v3_near_floor = v3_held <= floor * 1.4  # within 40% of optimal => trains well
-    print(f"\n  V3 reaches {'NEAR the entropy floor' if v3_near_floor else 'NOT near floor'} "
-          f"on the learnable LM task => V3 {'TRAINS WELL' if v3_near_floor else 'needs review'}.")
+    print(f"\n  V4 reaches {'NEAR the entropy floor' if v3_near_floor else 'NOT near floor'} "
+          f"on the learnable LM task => V4 {'TRAINS WELL' if v3_near_floor else 'needs review'}.")
     print("  (V2 converges faster because it is a tiny single-block model on a trivial task;")
-    print("   V3 is deeper and converges in more steps, as expected for a bigger model.)")
+    print("   V4 is deeper and converges in more steps, as expected for a bigger model.)")
     print("=" * 72)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    json.dump({"v2_params": v2p, "v3_params": v3p, "label_smoothing": LABEL_SMOOTH,
-               "markov": {"v2": h2m, "v3": h3m, "v2_final": v2_held, "v3_final": v3_held,
+    json.dump({"v2_params": v2p, "v4_params": v3p, "label_smoothing": LABEL_SMOOTH,
+               "markov": {"v2": h2m, "v4": h3m, "v2_final": v2_held, "v4_final": v3_held,
                           "floor": floor},
-               "recall": {"v2": h2r, "v3": h3r, "chance": chance},
-               "verdict": "V3 trains well (reaches near entropy floor)" if v3_near_floor
+               "recall": {"v2": h2r, "v4": h3r, "chance": chance},
+               "verdict": "V4 trains well (reaches near entropy floor)" if v3_near_floor
                           else "investigate"}, open(args.out, "w"), indent=2)
     print(f"\nSaved {args.out}")
 

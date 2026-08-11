@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""MCR-Attention V3.0 configuration.
+"""MCR-Attention V4.0 configuration.
 
-Centralized, validated configuration for the V3 multi-scale recurrent
-attention model. Adds **stacked blocks** (depth), an explicit architecture
-``arch_version`` for the compatibility layer, geometric decay initialization,
-and a per-block feed-forward network — all while keeping every existing V2
-field so that legacy checkpoints still load.
+Centralized, validated configuration for the V4 multi-scale recurrent
+attention model. V4 keeps every V3 field (so V3 checkpoints load) and adds
+performance knobs: the chunked fp32 scan, batched memory, and the explicit
+architecture ``arch_version`` used by the compatibility layer.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import warnings
+from dataclasses import dataclass
 
 
 @dataclass
@@ -41,9 +41,17 @@ class MCRConfig:
         ffn_type: Feed-forward type per block: ``"swiglu"`` or ``"gelu"``.
         ffn_hidden: Feed-forward inner size. ``0`` => auto (``8/3 * d_model``).
         tie_embeddings: Tie embedding weights with the language head.
-        mlp_hidden: Language head MLP hidden dim (kept for V2 compatibility).
-        max_seq_len: Maximum supported sequence length.
+        mlp_hidden: Language head MLP hidden dim (kept for V2/V3 compatibility).
+        max_seq_len: Informational only in V4 — the recurrence and RoPE are
+            unbounded, so the model can process arbitrarily long sequences.
         arch_version: Architecture version tag used by the compatibility layer.
+        scan_mode: ``"chunked"`` (V4 default, fp32 hierarchical scan),
+            ``"analytic"`` (V3-style float64 cumsum) or ``"sequential"``
+            (for-loop reference / debugging).
+        scan_chunk_size: Positions per chunk in the hierarchical scan.
+        memory_impl: ``"auto"`` (V4 default: batched einsum on CUDA, per-scale
+            loop on CPU), ``"batched"`` (all scales in one einsum) or
+            ``"looped"`` (per-scale Python loop — V3-style, for benchmarking).
     """
 
     vocab_size: int = 32000
@@ -63,7 +71,11 @@ class MCRConfig:
     tie_embeddings: bool = False
     mlp_hidden: int = 2048
     max_seq_len: int = 32768
-    arch_version: str = "3.0.0"
+    arch_version: str = "4.0.0"
+    # V4 performance knobs.
+    scan_mode: str = "chunked"   # "chunked" (V4 default) | "analytic" (V3-style) | "sequential" (debug)
+    scan_chunk_size: int = 64    # chunk size for the hierarchical scan
+    memory_impl: str = "auto"    # "auto" (batched on CUDA, looped on CPU) | "batched" | "looped"
 
     def __post_init__(self) -> None:
         """Validate configuration parameters after initialization."""
@@ -91,6 +103,19 @@ class MCRConfig:
             raise ValueError(f"mlp_hidden must be a non-negative integer (0=auto), got {self.mlp_hidden}")
         if not isinstance(self.max_seq_len, int) or self.max_seq_len < 1:
             raise ValueError(f"max_seq_len must be a positive integer, got {self.max_seq_len}")
+        if self.scan_mode not in ("chunked", "analytic", "sequential"):
+            raise ValueError(f"scan_mode must be 'chunked', 'analytic' or 'sequential', got {self.scan_mode!r}")
+        if not isinstance(self.scan_chunk_size, int) or self.scan_chunk_size < 1:
+            raise ValueError(f"scan_chunk_size must be a positive integer, got {self.scan_chunk_size}")
+        if self.memory_impl not in ("auto", "batched", "looped"):
+            raise ValueError(f"memory_impl must be 'auto', 'batched' or 'looped', got {self.memory_impl!r}")
+        if self.tie_embeddings and self.mlp_hidden not in (0, self.d_model):
+            warnings.warn(
+                "tie_embeddings=True is ignored because mlp_hidden "
+                f"({self.mlp_hidden}) != d_model ({self.d_model}). "
+                "Set mlp_hidden=d_model (or 0 for auto) to actually tie embeddings.",
+                stacklevel=2,
+            )
 
     @property
     def scale_lengths(self) -> list[int]:

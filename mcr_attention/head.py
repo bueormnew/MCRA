@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Language head for MCR-Attention V3.0.
+"""Language head for MCR-Attention V4.0.
 
 Two-layer GELU MLP projecting the residual stream to vocabulary logits, with
 optional embedding weight tying. ``mlp_hidden == 0`` resolves to

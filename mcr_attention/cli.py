@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Command-line interface for MCR-Attention V3.0.
+"""Command-line interface for MCR-Attention V4.0.
 
 Usage::
     mcr-attention info <path>
@@ -83,8 +83,8 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
     model = MCRModel(config).eval()
     num_params = sum(p.numel() for p in model.parameters())
 
-    print("MCR-Attention V3.0 Benchmark")
-    print(f"  d_model={args.d_model}, vocab_size={args.vocab_size}, layers={args.num_layers}")
+    print("MCR-Attention V4.0 Benchmark")
+    print(f"  d_model={args.d_model}, vocab_size={args.vocab_size}, layers={args.layers}")
     print(f"  Parameters: {num_params:,}")
     print("=" * 64)
     print(f"{'Length':>8} | {'Parallel (ms)':>13} | {'Tok/s (parallel)':>17} | {'Stream ms/tok':>14}")

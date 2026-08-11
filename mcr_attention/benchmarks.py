@@ -349,7 +349,7 @@ def evaluate_benchmark(
         input_tokens = input_tokens.to(device)
         target = target.to(device)
 
-        # Model forward: V3 returns [B, N, vocab] (multi-position); take the
+        # Model forward: V4 returns [B, N, vocab] (multi-position); take the
         # last position's prediction. V2 legacy returns [B, vocab].
         logits = model(input_tokens)
         if logits.dim() == 3:

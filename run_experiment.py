@@ -1,4 +1,4 @@
-"""MCR-Attention V2.0 Experiment Script.
+"""MCR-Attention V4.0 Experiment Script.
 
 This script:
 1. Generates synthetic data with long-range dependencies
@@ -253,7 +253,7 @@ def run_training(num_steps: int = 2000, batch_size: int = 16, seq_len: int = 256
     print("SECTION 2: TRAINING")
     print("=" * 70)
 
-    # Model config (V3: stacked blocks + auto hidden sizes)
+    # Model config (V4: stacked blocks + auto hidden sizes)
     model_config = MCRAttentionConfig(
         vocab_size=VOCAB_SIZE,
         d_model=128,
@@ -470,7 +470,7 @@ def create_plots(losses: list[float], benchmark_results: dict, log_interval: int
     ax.plot(smoothed, linewidth=1.5, color='#2196F3')
     ax.set_xlabel("Training Step", fontsize=12)
     ax.set_ylabel("Loss", fontsize=12)
-    ax.set_title("MCR-Attention V2.0 — Training Loss", fontsize=14)
+    ax.set_title("MCR-Attention V4.0 — Training Loss", fontsize=14)
     ax.grid(True, alpha=0.3)
     ax.set_xlim(0, len(losses))
     fig.tight_layout()
@@ -489,7 +489,7 @@ def create_plots(losses: list[float], benchmark_results: dict, log_interval: int
     ax.plot(lengths, time_per_token, 'o-', linewidth=2, markersize=8, color='#4CAF50')
     ax.set_xlabel("Sequence Length", fontsize=12)
     ax.set_ylabel("Time per Token (ms)", fontsize=12)
-    ax.set_title("MCR-Attention V2.0 — Streaming Speed vs Sequence Length", fontsize=14)
+    ax.set_title("MCR-Attention V4.0 — Streaming Speed vs Sequence Length", fontsize=14)
     ax.set_xscale('log', base=2)
     ax.grid(True, alpha=0.3)
     ax.axhline(y=sum(time_per_token) / len(time_per_token), color='red',
@@ -505,7 +505,7 @@ def create_plots(losses: list[float], benchmark_results: dict, log_interval: int
     ax.plot(lengths, memory_kb, 's-', linewidth=2, markersize=8, color='#FF9800')
     ax.set_xlabel("Sequence Length", fontsize=12)
     ax.set_ylabel("Peak Memory (KB)", fontsize=12)
-    ax.set_title("MCR-Attention V2.0 — Memory Usage vs Sequence Length", fontsize=14)
+    ax.set_title("MCR-Attention V4.0 — Memory Usage vs Sequence Length", fontsize=14)
     ax.set_xscale('log', base=2)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -518,7 +518,7 @@ def create_plots(losses: list[float], benchmark_results: dict, log_interval: int
     ax.plot(lengths, throughput, 'D-', linewidth=2, markersize=8, color='#9C27B0')
     ax.set_xlabel("Sequence Length", fontsize=12)
     ax.set_ylabel("Tokens per Second", fontsize=12)
-    ax.set_title("MCR-Attention V2.0 — Throughput vs Sequence Length", fontsize=14)
+    ax.set_title("MCR-Attention V4.0 — Throughput vs Sequence Length", fontsize=14)
     ax.set_xscale('log', base=2)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -585,7 +585,7 @@ def print_summary(model: MCRAttentionModel, losses: list[float],
 def main():
     """Run the complete experiment."""
     print("=" * 70)
-    print("    MCR-Attention V2.0 -- Experiment Script")
+    print("    MCR-Attention V4.0 -- Experiment Script")
     print("=" * 70)
     print()
 

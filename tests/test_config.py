@@ -22,7 +22,7 @@ class TestDefaults:
         assert config.ffn_type == "swiglu"
         assert config.tie_embeddings is False
         assert config.max_seq_len == 32768
-        assert config.arch_version == "3.0.0"
+        assert config.arch_version == "4.0.0"
 
     def test_alias_compatibility(self):
         assert MCRAttentionConfig is MCRConfig

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
-"""MCR-Attention V3.0 quality & mission benchmark suite.
+"""MCR-Attention V4.0 quality & mission benchmark suite.
 
 Verifies the four pillars of MCRA's mission and reports them as PASS/FAIL:
 
@@ -146,7 +146,7 @@ def bench_train_inference_identity(model, vocab):
     ok = cos > 0.999
     print(f"  cosine {cos:.8f} | max|diff| {max_diff:.2e} | argmax match "
           f"{int(log_par.argmax()) == int(log_str.argmax())}")
-    print(f"  -> {'PASS' if ok else 'CHECK'} (V3 makes training == inference math)")
+    print(f"  -> {'PASS' if ok else 'CHECK'} (V4 makes training == inference math)")
     return ok
 
 
@@ -168,7 +168,7 @@ def main():
         model = model.cuda()
 
     print("=" * 66)
-    print("MCR-Attention V3.0 — Mission Benchmark Suite")
+    print("MCR-Attention V4.0 — Mission Benchmark Suite")
     print("=" * 66)
     print(f"  d_model={cfg.d_model} layers={cfg.num_layers} scales={cfg.num_scales} "
           f"vocab={cfg.vocab_size} device={device}")
