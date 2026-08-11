@@ -47,6 +47,13 @@ class RotaryPositionEncoding(nn.Module):
     For pair ``(2i, 2i+1)`` the frequency is ``theta_i = base^(-2i/d_model)``
     and the rotation angle at position ``t`` is ``t * theta_i``. Supports a
     position ``offset`` for streaming.
+
+    V4 speedup: the ``cos``/``sin`` tables are **cached** and grown
+    geometrically on demand (never recomputed per call). Streaming generates
+    one token per call, so this turns an O(1) trig computation per token into
+    a pure table lookup — a meaningful win for long generation. The cache is
+    unbounded (grows as positions grow), matching the model's unbounded
+    context support.
     """
 
     def __init__(self, d_model: int, base: float = 10000.0, max_seq_len: int = 32768) -> None:
@@ -57,14 +64,30 @@ class RotaryPositionEncoding(nn.Module):
         self.base = base
         self.max_seq_len = max_seq_len
         inv_freq = 1.0 / (base ** (torch.arange(0, d_model, 2).float() / d_model))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("inv_freq", inv_freq, persistent=True)  # saved in HF checkpoints (meta-device load safe)
+        self.register_buffer("_cos_cache", torch.empty(0), persistent=False)
+        self.register_buffer("_sin_cache", torch.empty(0), persistent=False)
+        self._cache_len = 0
+
+    def _ensure_cache(self, n: int) -> None:
+        """Grow the cos/sin tables to at least ``n`` positions (geometric)."""
+        if n <= self._cache_len:
+            return
+        target = max(n, 2 * self._cache_len) if self._cache_len else n
+        device, dtype = self.inv_freq.device, self.inv_freq.dtype
+        positions = torch.arange(target, device=device, dtype=dtype)
+        angles = positions.unsqueeze(1) * self.inv_freq.unsqueeze(0)  # [n, d/2]
+        self._cos_cache = torch.cos(angles)
+        self._sin_cache = torch.sin(angles)
+        self._cache_len = target
 
     def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
         _, seq_len, _ = x.shape
-        positions = torch.arange(offset, offset + seq_len, device=x.device, dtype=self.inv_freq.dtype)
-        angles = positions.unsqueeze(1) * self.inv_freq.unsqueeze(0)  # [N, d/2]
-        cos_angles = torch.cos(angles)
-        sin_angles = torch.sin(angles)
+        end = offset + seq_len
+        if end > self._cache_len:
+            self._ensure_cache(end)
+        cos_angles = self._cos_cache[offset:end]  # [N, d/2]
+        sin_angles = self._sin_cache[offset:end]
 
         x_even = x[..., 0::2]  # [B, N, d/2]
         x_odd = x[..., 1::2]

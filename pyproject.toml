@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcr-attention"
-version = "4.0.0"
-description = "MCR-Attention V4.0: Multi-Scale Compressed Recurrent Attention — efficient autoregressive language modeling with linear-cost multi-scale recurrent memories and adaptive attention routing."
+version = "4.1.0"
+description = "MCR-Attention V4.1: Multi-Scale Compressed Recurrent Attention — efficient autoregressive language modeling with linear-cost multi-scale recurrent memories and adaptive attention routing."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.10"
@@ -34,9 +34,16 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "hypothesis>=6.0",
+    # HF integration is exercised by the test suite (tests/test_hf.py);
+    # including it in dev means CI runs the HF tests on every PR.
+    "transformers>=4.35.0",
+    "huggingface-hub>=0.20.0",
 ]
 benchmark = [
     "matplotlib>=3.5",
+]
+triton = [
+    "triton>=2.1",
 ]
 hf = [
     "transformers>=4.35.0",
@@ -49,7 +56,7 @@ notebook = [
     "matplotlib>=3.5",
 ]
 all = [
-    "mcr-attention[dev,benchmark,hf]",
+    "mcr-attention[dev,benchmark,hf,triton]",
 ]
 
 [project.urls]

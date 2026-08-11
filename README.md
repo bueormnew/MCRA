@@ -1,4 +1,4 @@
-# MCR-Attention V4.0
+# MCR-Attention V4.1
 
 **Multi-Scale Compressed Recurrent Attention** — an autoregressive language
 model architecture that replaces quadratic self-attention with **K multi-scale
@@ -38,7 +38,7 @@ Measured on the bundled benchmark suite (CPU, d_model=128, 2 layers):
 [4] Train/inference identity: cosine 1.00000000                -> IDENTICAL PASS
 ```
 
-## What's new in V4 (vs V3)
+## What's new (V4.1 vs V4.0, then V4.0 vs V3)
 
 V4 keeps V3's philosophy and math — and makes it *much* faster, unbounded in
 context, and fully tooled:
@@ -70,6 +70,21 @@ context, and fully tooled:
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full diff.
 
+### V4.1 — Triton scan, HF tests, RoPE cache
+
+- **Optional Triton scan kernel** (`mcr_attention/triton_scan.py`): a fused
+  GPU implementation of the chunked scan (two kernels: local scan +
+  start-state correction). Auto-selected on CUDA when
+  `pip install mcr-attention[triton]` is present; falls back to the torch
+  scan otherwise. Chunk size and block sizes are parameters
+  (`scan_chunk_size`, `d_state`) — nothing hardcoded.
+- **RoPE cache**: cos/sin tables are cached and grown geometrically, so
+  streaming generation is a table lookup instead of per-token trig.
+- **HuggingFace test suite** (`tests/test_hf.py`, run in CI):
+  AutoModelForCausalLM roundtrip, real streaming via `MCRCache`,
+  config roundtrips. Model sizes are parametrized, not hardcoded.
+- `MCRConfig.arch_version` → `4.1.0`.
+
 ---
 
 ## Installation
@@ -83,6 +98,7 @@ Optional extras:
 ```bash
 pip install "mcr-attention[dev]"        # pytest, hypothesis
 pip install "mcr-attention[hf]"         # transformers + huggingface-hub
+pip install "mcr-attention[triton]"      # optional Triton scan kernel (GPU)
 pip install "mcr-attention[benchmark]"  # matplotlib
 pip install "mcr-attention[all]"
 ```
@@ -240,7 +256,7 @@ MCRConfig(
     tie_embeddings=False,
     mlp_hidden=0,         # head MLP width (0 = auto: 4 · d_model)
     max_seq_len=32768,    # informational only — context is unbounded in V4
-    scan_mode="chunked",  # "chunked" (V4) | "analytic" (V3-style) | "sequential" (debug)
+    scan_mode="chunked",  # "chunked" (V4; auto-uses Triton on CUDA) | "triton" | "analytic" | "sequential"
     scan_chunk_size=64,   # positions per chunk in the hierarchical scan
     memory_impl="auto",   # "auto" (batched on CUDA, looped on CPU) | "batched" | "looped"
 )
@@ -337,6 +353,10 @@ python benchmarks/bench_speed.py --d-model 256 --layers 4 --scales 8
 
 Synthetic-quality tasks (copy / needle / associative recall) live in
 `mcr_attention.benchmarks`.
+
+HuggingFace integration tests run in CI (`pip install -e ".[dev,hf]"`) and
+cover `AutoModelForCausalLM`/`AutoConfig` roundtrips and streaming generation
+via the recurrent cache.
 
 ---
 

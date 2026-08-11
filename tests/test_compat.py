@@ -39,7 +39,7 @@ class TestVersionDetection:
         assert _detect_arch(d) == "v3"
 
     def test_v4_dict_detected(self):
-        d = dict(V2_DICT, arch_version="4.0.0", num_layers=4)
+        d = dict(V2_DICT, arch_version="4.1.0", num_layers=4)
         assert _detect_arch(d) == "v4"
 
 
@@ -73,7 +73,7 @@ class TestRoundtripSaveLoad:
         path = tmp_path / "v4model"
         save_model(m, str(path))
         with open(path / "config.json") as f:
-            assert json.load(f)["arch_version"] == "4.0.0"
+            assert json.load(f)["arch_version"] == "4.1.0"
         loaded = load_model(str(path))
         assert isinstance(loaded, MCRModel)
         ids = torch.randint(0, 256, (1, 8))

@@ -173,7 +173,7 @@ def convert_v2_to_v4(
     v4_dict = dict(v2_dict)
     v4_dict["num_layers"] = num_layers
     v4_dict["ffn_hidden"] = ffn_hidden
-    v4_dict["arch_version"] = "4.0.0"
+    v4_dict["arch_version"] = "4.1.0"
     v4_dict.setdefault("use_rope", True)
     v4_dict.setdefault("init_scales_geometric", False)  # don't overwrite learned decays
     config = MCRConfig(**v4_dict)
@@ -219,7 +219,7 @@ def convert_v3_to_v4(src_path: str, dst_path: str) -> MCRModel:
         raise ValueError(f"{src_path} is not a V3 model (arch={_detect_arch(v3_dict)}).")
 
     v4_dict = dict(v3_dict)
-    v4_dict["arch_version"] = "4.0.0"
+    v4_dict["arch_version"] = "4.1.0"
     config = MCRConfig(**v4_dict)
     model = MCRModel(config)
 

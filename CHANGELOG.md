@@ -4,7 +4,48 @@ All notable changes to **MCR-Attention** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [4.0.0] — 2026-08-11
+## [4.1.0] — 2026-08-11
+
+V4.1 adds speed and tooling on top of 4.0 (no math changes).
+
+### Added
+- **Optional Triton scan kernel** (`mcr_attention/triton_scan.py`): fused GPU
+  implementation of the hierarchical chunked scan — one program per
+  (row, chunk) for the local scan (shifted-prefix closed form, fp32) and a
+  second kernel for the start-state correction. Auto-selected on CUDA when
+  Triton is installed (`pip install mcr-attention[triton]`); the caller falls
+  back to the torch scan when Triton is missing or the per-chunk decay range
+  would overflow the fp32 form. Chunk size and block sizes come from
+  `scan_chunk_size`/`d_state` — no hardcoded sizes.
+- **RoPE cos/sin cache** (`embedding.py`): tables are cached and grown
+  geometrically on demand; streaming generation is a lookup, not a per-token
+  trig computation. Unbounded (supports the unbounded-context guarantee).
+- **HuggingFace test suite** (`tests/test_hf.py`): `AutoModelForCausalLM`
+  roundtrip (remote code), `AutoConfig` roundtrip, streaming cache semantics,
+  HF-vs-native greedy generation equality. Model sizes are pytest
+  parameters. CI now installs `.[dev,hf]` so these run on every PR.
+- `MCRConfig.scan_mode="triton"` to force the kernel (with a fallback
+  warning), `scan_mode="chunked"` auto-prefers it on CUDA.
+
+### Changed
+- `embedding.rope.inv_freq` is now a **persistent buffer** (saved in
+  checkpoints) so HF's meta-device loading (`low_cpu_mem_usage`) restores it
+  exactly; `load_model` injects it for older V3/V4 checkpoints that lack it.
+- `MCRConfig.arch_version` default → `"4.1.0"`.
+
+### Fixed
+- `MCRForCausalLM.generate_text` used `self.tokenizer` directly; now
+  `getattr(self, "tokenizer", None)` (an `nn.Module` raises `AttributeError`
+  for unset attributes instead of returning `None`).
+- HF `from_pretrained` (meta device) produced garbage RoPE frequencies for
+  non-persistent `inv_freq` — fixed by making it persistent.
+
+### Tests
+- 138 passed, 5 skipped (Triton-on-CUDA tests skip without a GPU): added
+  `tests/test_hf.py` (10 cases, 2 sizes each) and `tests/test_triton_scan.py`
+  (module contract + CUDA correctness vs the torch reference).
+
+
 
 V4 keeps the V3 architecture and its math (multi-scale linear recurrences +
 1×K attention router, train == inference, unbounded soft windows) and makes it

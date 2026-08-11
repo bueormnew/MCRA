@@ -405,6 +405,10 @@ def load_model(path: str, device: str = "cpu") -> nn.Module:
               f"(identical math). arch_version={config.arch_version}")
     elif arch == "v4":
         state_dict = _load_v4_state_dict(state_dict, config)
+    # RoPE inv_freq is deterministic from config; old checkpoints (V3, or V4
+    # saved before it became persistent) may lack the key — inject it.
+    if "embedding.rope.inv_freq" not in state_dict:
+        state_dict["embedding.rope.inv_freq"] = model.embedding.rope.inv_freq.detach()
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()

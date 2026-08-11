@@ -42,7 +42,7 @@ License: GNU AGPL-3.0-or-later
 GitHub:  https://github.com/bueormnew/MCRA
 """
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 __author__ = "Gerson Fabian Buenahora Ormaza (BUEORM)"
 __email__ = "dalusx64@gmail.com"
 __license__ = "AGPL-3.0-or-later"

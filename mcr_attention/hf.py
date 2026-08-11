@@ -88,7 +88,7 @@ class MCRPretrainedConfig(PretrainedConfig):  # type: ignore[misc]
         tie_embeddings: bool = False,
         mlp_hidden: int = 0,
         max_seq_len: int = 32768,
-        arch_version: str = "4.0.0",
+        arch_version: str = "4.1.0",
         scan_mode: str = "chunked",
         scan_chunk_size: int = 64,
         memory_impl: str = "auto",
@@ -292,7 +292,7 @@ if _HAS_TRANSFORMERS:
             repetition_penalty: float = 1.1,
             do_sample: bool = True,
         ) -> str:
-            if self.tokenizer is None:  # type: ignore[attr-defined]
+            if getattr(self, "tokenizer", None) is None:
                 raise RuntimeError("No tokenizer attached. Set MCRForCausalLM().tokenizer.")
             ids = self.tokenizer.encode(prompt)
             gen = _generate_tokens(

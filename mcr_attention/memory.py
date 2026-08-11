@@ -112,6 +112,56 @@ class MultiScaleMemory(nn.Module):
         """``[K, d_state]`` log-decay (<= 0)."""
         return -F.softplus(self.lambda_param)
 
+    # ------------------------------------------------------------------- scan
+
+    def _scan(
+        self,
+        ld: torch.Tensor,
+        pb: torch.Tensor,
+        mask: torch.Tensor | None,
+        init: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch to the configured scan implementation.
+
+        * ``"chunked"`` (default): Triton kernel on CUDA when available
+          (``mcr-attention[triton]``), else the torch chunked scan.
+        * ``"triton"``: force the Triton kernel (falls back with a warning).
+        * ``"analytic"``: V3-style float64 cumsum scan.
+        * ``"sequential"``: for-loop reference (debugging).
+
+        Returns ``(hiddens [*, N, D], final_state [*, D])``.
+        """
+        if self.scan_mode in ("chunked", "triton"):
+            if pb.is_cuda:
+                from mcr_attention.triton_scan import triton_chunked_scan
+
+                res = triton_chunked_scan(
+                    ld, pb, mask, chunk_size=self.chunk_size, initial_state=init
+                )
+                if res is not None:
+                    return res
+                if self.scan_mode == "triton":
+                    import warnings
+
+                    warnings.warn(
+                        "scan_mode='triton' requested but the Triton scan is "
+                        "unavailable (install `mcr-attention[triton]` or use a "
+                        "CUDA device); falling back to the chunked torch scan.",
+                        stacklevel=2,
+                    )
+        if self.scan_mode == "analytic":
+            hiddens = fast_linear_scan(ld, pb, mask, initial_state=init)
+            return hiddens, hiddens[:, -1, :]
+        if self.scan_mode == "sequential":
+            from mcr_attention.scan import sequential_scan
+
+            hiddens = sequential_scan(ld, pb, mask)
+            if init is not None:
+                P = torch.cumsum(ld, dim=1)
+                hiddens = hiddens + torch.exp(P) * init.unsqueeze(1)
+            return hiddens, hiddens[:, -1, :]
+        return chunked_scan(ld, pb, mask, chunk_size=self.chunk_size, initial_state=init)
+
     # ----------------------------------------------------------------- training
 
     def forward_causal(
@@ -158,13 +208,7 @@ class MultiScaleMemory(nn.Module):
                     proj = proj * torch.sigmoid(g)
                 ld_k = log_a[k].view(1, 1, self.d_state).expand(B, N, self.d_state)
                 init_k = states[k] if states is not None else None  # [B, ds]
-                if self.scan_mode == "analytic":
-                    h = fast_linear_scan(ld_k, proj, mask, initial_state=init_k)
-                    final_k = h[:, -1, :]
-                else:
-                    h, final_k = chunked_scan(
-                        ld_k, proj, mask, chunk_size=self.chunk_size, initial_state=init_k
-                    )
+                h, final_k = self._scan(ld_k, proj, mask, init_k)
                 C_list.append(torch.einsum("bnd,od->bno", h, self.out_weight[k]))
                 final_list.append(final_k)
             C = torch.stack(C_list, dim=2)  # [B, N, K, d]
@@ -191,20 +235,7 @@ class MultiScaleMemory(nn.Module):
             scan_mask = mask.unsqueeze(1).expand(B, K, N).reshape(B * K, N)
 
         init = states.reshape(K * B, self.d_state) if states is not None else None
-        if self.scan_mode == "analytic":
-            hiddens = fast_linear_scan(ld, pb, scan_mask, initial_state=init)
-            final = hiddens[:, -1, :]
-        elif self.scan_mode == "sequential":
-            from mcr_attention.scan import sequential_scan
-            hiddens = sequential_scan(ld, pb, scan_mask)
-            if init is not None:
-                P = torch.cumsum(ld, dim=1)
-                hiddens = hiddens + torch.exp(P) * init.unsqueeze(1)
-            final = hiddens[:, -1, :]
-        else:
-            hiddens, final = chunked_scan(
-                ld, pb, scan_mask, chunk_size=self.chunk_size, initial_state=init
-            )
+        hiddens, final = self._scan(ld, pb, scan_mask, init)
         hiddens = hiddens.view(K, B, N, self.d_state)
 
         C = torch.einsum("kbnd,kod->bnko", hiddens, self.out_weight)  # [B, N, K, d]

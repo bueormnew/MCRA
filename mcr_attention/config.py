@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""MCR-Attention V4.0 configuration.
+"""MCR-Attention V4.1 configuration.
 
 Centralized, validated configuration for the V4 multi-scale recurrent
 attention model. V4 keeps every V3 field (so V3 checkpoints load) and adds
@@ -45,9 +45,10 @@ class MCRConfig:
         max_seq_len: Informational only in V4 — the recurrence and RoPE are
             unbounded, so the model can process arbitrarily long sequences.
         arch_version: Architecture version tag used by the compatibility layer.
-        scan_mode: ``"chunked"`` (V4 default, fp32 hierarchical scan),
-            ``"analytic"`` (V3-style float64 cumsum) or ``"sequential"``
-            (for-loop reference / debugging).
+        scan_mode: ``"chunked"`` (default: fp32 hierarchical scan; uses the
+            optional Triton kernel automatically on CUDA), ``"triton"``
+            (force the Triton kernel), ``"analytic"`` (V3-style float64
+            cumsum) or ``"sequential"`` (for-loop reference / debugging).
         scan_chunk_size: Positions per chunk in the hierarchical scan.
         memory_impl: ``"auto"`` (V4 default: batched einsum on CUDA, per-scale
             loop on CPU), ``"batched"`` (all scales in one einsum) or
@@ -71,7 +72,7 @@ class MCRConfig:
     tie_embeddings: bool = False
     mlp_hidden: int = 2048
     max_seq_len: int = 32768
-    arch_version: str = "4.0.0"
+    arch_version: str = "4.1.0"
     # V4 performance knobs.
     scan_mode: str = "chunked"   # "chunked" (V4 default) | "analytic" (V3-style) | "sequential" (debug)
     scan_chunk_size: int = 64    # chunk size for the hierarchical scan
@@ -103,8 +104,10 @@ class MCRConfig:
             raise ValueError(f"mlp_hidden must be a non-negative integer (0=auto), got {self.mlp_hidden}")
         if not isinstance(self.max_seq_len, int) or self.max_seq_len < 1:
             raise ValueError(f"max_seq_len must be a positive integer, got {self.max_seq_len}")
-        if self.scan_mode not in ("chunked", "analytic", "sequential"):
-            raise ValueError(f"scan_mode must be 'chunked', 'analytic' or 'sequential', got {self.scan_mode!r}")
+        if self.scan_mode not in ("chunked", "triton", "analytic", "sequential"):
+            raise ValueError(
+                f"scan_mode must be 'chunked', 'triton', 'analytic' or 'sequential', got {self.scan_mode!r}"
+            )
         if not isinstance(self.scan_chunk_size, int) or self.scan_chunk_size < 1:
             raise ValueError(f"scan_chunk_size must be a positive integer, got {self.scan_chunk_size}")
         if self.memory_impl not in ("auto", "batched", "looped"):
