@@ -50,10 +50,8 @@ class TestStreaming:
     def test_init_stream_states_structure(self, model, model_config):
         states = model.init_stream_states(2)
         assert len(states) == model_config.num_layers
-        for block_states in states:
-            assert len(block_states) == model_config.num_scales
-            for s in block_states:
-                assert s.shape == (2, model_config.d_state)
+        for s in states:
+            assert s.shape == (model_config.num_scales, 2, model_config.d_state)
 
     def test_stream_step_shapes(self, model, model_config):
         states = model.init_stream_states(2)
@@ -61,6 +59,7 @@ class TestStreaming:
         logits, new_states = model.stream_step(token, states, position=0)
         assert logits.shape == (2, model_config.vocab_size)
         assert len(new_states) == model_config.num_layers
+        assert new_states[0].shape == (model_config.num_scales, 2, model_config.d_state)
 
     def test_multi_step_streaming(self, model, model_config):
         states = model.init_stream_states(2)
@@ -68,6 +67,35 @@ class TestStreaming:
             token = torch.randint(0, model_config.vocab_size, (2, 1))
             logits, states = model.stream_step(token, states, position=pos)
             assert logits.shape == (2, model_config.vocab_size)
+
+
+class TestLongContext:
+    """V4: unbounded context via chunked state-carry forwards."""
+
+    def test_forward_chunked_matches_forward(self, model, model_config):
+        ids = torch.randint(0, model_config.vocab_size, (2, 100))
+        with torch.no_grad():
+            full = model(ids)
+            chunked = model.forward_chunked(ids, chunk_size=37)
+        assert full.shape == chunked.shape
+        assert torch.allclose(full, chunked, atol=1e-3)
+
+    def test_forward_chunked_long_sequence(self, model, model_config):
+        """A sequence far beyond any scale length still produces logits."""
+        ids = torch.randint(0, model_config.vocab_size, (1, 4096))
+        with torch.no_grad():
+            logits = model.forward_chunked(ids, chunk_size=256)
+        assert logits.shape == (1, 4096, model_config.vocab_size)
+        assert torch.isfinite(logits).all()
+
+    def test_forward_chunked_with_mask(self, model, model_config):
+        ids = torch.randint(0, model_config.vocab_size, (1, 60))
+        mask = torch.ones(1, 60)
+        mask[:, -10:] = 0
+        with torch.no_grad():
+            a = model(ids, mask=mask)
+            b = model.forward_chunked(ids, chunk_size=23, mask=mask)
+        assert torch.allclose(a, b, atol=1e-3)
 
 
 class TestGradientFlow:

@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Position-wise feed-forward networks for MCR-Attention V3.0.
+"""Position-wise feed-forward networks for MCR-Attention V4.0.
 
 Both variants are O(N) to train (applied independently at every position) and
 O(1) per token to stream — keeping the model's linear-cost philosophy.
+
+V4 speedup: the SwiGLU gate and up projections are **fused into a single
+``[2*hidden, d_model]`` linear** (``w_gu``), halving the number of GEMMs
+compared to the V3 two-projection implementation. The math is identical
+(``silu(g) * u`` after splitting the output).
 """
 
 from __future__ import annotations
@@ -17,23 +22,23 @@ from mcr_attention.config import MCRConfig
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU feed-forward: ``drop(W_down(silu(W_gate x) * W_up x))``.
+    """Fused SwiGLU feed-forward: ``drop(W_down(silu(g) * u))``.
 
-    Three projections of size ``hidden`` (the standard Llama-style GLU MLP).
+    ``g, u = W_gu(x).chunk(2)`` — one fused ``[2h, d]`` projection instead of
+    the classic two separate ``[h, d]`` projections (V3-style).
     """
 
     def __init__(self, config: MCRConfig) -> None:
         super().__init__()
         d = config.d_model
         h = config.resolved_ffn_hidden
-        self.w_gate = nn.Linear(d, h, bias=False)
-        self.w_up = nn.Linear(d, h, bias=False)
+        self.w_gu = nn.Linear(d, 2 * h, bias=False)
         self.w_down = nn.Linear(h, d, bias=False)
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.silu(self.w_gate(x)) * self.w_up(x)
-        return self.dropout(self.w_down(x))
+        g, u = self.w_gu(x).chunk(2, dim=-1)
+        return self.dropout(self.w_down(F.silu(g) * u))
 
 
 class GELUFFN(nn.Module):

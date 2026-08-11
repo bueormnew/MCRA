@@ -1,13 +1,14 @@
-# MCR-Attention V3.0
+# MCR-Attention V4.1
 
 **Multi-Scale Compressed Recurrent Attention** — an autoregressive language
 model architecture that replaces quadratic self-attention with **K multi-scale
-linear recurrences** and a tiny **1×K attention router**, stacked into
+linear recurrences** (unbounded soft windows that compress the whole context
+into K memory vectors) and a tiny **1×K attention router**, stacked into
 configurable depth.
 
 > **Mission:** keep using attention — but simple and *linear everywhere*.
-> **O(N) training**, **O(1) per-token streaming inference**, GPT-style
-> autoregressive generation, optimized.
+> **O(N) training**, **O(1) per-token streaming inference**, **unbounded
+> context**, GPT-style autoregressive generation, optimized.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-red.svg)](./LICENSE)
@@ -25,32 +26,64 @@ scale is an independent linear recurrence with a learned decay, so:
 | Mode | Time | Memory |
 |------|------|--------|
 | **Training** (parallel scan) | **O(N)** | O(N · layers · K · d_state) |
+| **Chunked long-context** (`forward_chunked`) | **O(N)** | O(chunk · layers · K · d_state) |
 | **Streaming inference** | **O(1) per token** | O(layers · K · d_state) |
 
 Measured on the bundled benchmark suite (CPU, d_model=128, 2 layers):
 
 ```
-[1] Parallel training cost: time ratio 27x over 32x length   -> ~LINEAR  PASS
-[2] Streaming latency: 1.49 -> 1.49 -> 1.49 -> 1.70 ms/token -> FLAT     PASS (O(1))
-[3] Streaming memory: 1.0 KB constant                        -> FLAT     PASS (O(1))
-[4] Train/inference identity: cosine 0.99999988              -> IDENTICAL PASS
+[1] Parallel training cost: time ratio 27.3x over 32x length   -> ~LINEAR  PASS
+[2] Streaming latency: 1.24 -> 1.37 ms/token                   -> FLAT     PASS (O(1))
+[3] Streaming memory: 1.0 KB constant                          -> FLAT     PASS (O(1))
+[4] Train/inference identity: cosine 1.00000000                -> IDENTICAL PASS
 ```
 
-## What's new in V3
+## What's new (V4.1 vs V4.0, then V4.0 vs V3)
 
-V3 keeps the philosophy and fixes the real issues of V2:
+V4 keeps V3's philosophy and math — and makes it *much* faster, unbounded in
+context, and fully tooled:
 
-- **Stacked blocks (depth)** — repeat the `{memory + router} + {FFN}` block
-  `num_layers` times. Streaming stays O(1); capacity goes up.
-- **Train == inference** — the parallel training forward and the streaming
-  inference step compute *exactly the same math* (V2 diverged for long-memory
-  scales).
-- **Geometric decay init** — each scale starts with its target memory horizon.
-- **O(N) scan** — a single fused `cumsum` (with a stable fallback).
-- **Real HuggingFace integration** — `AutoModelForCausalLM` compatible.
-- **V2 compatibility** — old models still load and run, bit-exact.
+- **Faster scan.** The O(N) recurrence now runs on a hierarchical **chunked
+  scan in float32** (was: float64 `cumsum`). Same O(N) complexity, no
+  overflow regimes, and on GPU it avoids the crippled float64 rate — the
+  single biggest per-step win for the training notebooks.
+- **Batched multi-scale memory.** All K scales live in one module with
+  stacked `[K, ...]` weights: **one** einsum projection and **one** scan for
+  all scales instead of K Python loops (`memory_impl="auto"` picks batched on
+  CUDA, looped on CPU).
+- **Fused SwiGLU.** Gate+up projections merged into a single `[2h, d]` linear
+  (half the GEMMs of V3's FFN).
+- **Unbounded context.** The model never resets: `MCRModel.forward_chunked`
+  consumes sequences of *any* length (100k, 1M tokens…) with bounded peak
+  memory, computing exactly the same recurrence as a full-sequence pass.
+  Streaming already was O(1) per token; RoPE positions are unbounded.
+- **Real streaming in HuggingFace.** `MCRForCausalLM.generate(...)` now uses a
+  genuine recurrent cache (`MCRCache`), so `model.generate()` is O(1) per
+  token instead of re-scoring the prompt every step.
+- **Compatibility.** V3 checkpoints load automatically (pure weight
+  reshape — identical math); V2 checkpoints keep loading bit-exact, and
+  `convert_v2_to_v4` / `convert_v3_to_v4` migrate directories.
+- **Fixes & polish.** CLI `benchmark` crash fixed, silent embedding-tie
+  warning, 116 tests, new speed-comparison benchmark
+  (`benchmarks/bench_speed.py`) and a real end-to-end training example in
+  Spanish (`examples/train_spanish_mini.py`).
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full diff.
+
+### V4.1 — Triton scan, HF tests, RoPE cache
+
+- **Optional Triton scan kernel** (`mcr_attention/triton_scan.py`): a fused
+  GPU implementation of the chunked scan (two kernels: local scan +
+  start-state correction). Auto-selected on CUDA when
+  `pip install mcr-attention[triton]` is present; falls back to the torch
+  scan otherwise. Chunk size and block sizes are parameters
+  (`scan_chunk_size`, `d_state`) — nothing hardcoded.
+- **RoPE cache**: cos/sin tables are cached and grown geometrically, so
+  streaming generation is a table lookup instead of per-token trig.
+- **HuggingFace test suite** (`tests/test_hf.py`, run in CI):
+  AutoModelForCausalLM roundtrip, real streaming via `MCRCache`,
+  config roundtrips. Model sizes are parametrized, not hardcoded.
+- `MCRConfig.arch_version` → `4.1.0`.
 
 ---
 
@@ -65,6 +98,7 @@ Optional extras:
 ```bash
 pip install "mcr-attention[dev]"        # pytest, hypothesis
 pip install "mcr-attention[hf]"         # transformers + huggingface-hub
+pip install "mcr-attention[triton]"      # optional Triton scan kernel (GPU)
 pip install "mcr-attention[benchmark]"  # matplotlib
 pip install "mcr-attention[all]"
 ```
@@ -108,6 +142,7 @@ def data_fn():
 trainer = Trainer(model, TrainingConfig(
     num_steps=10000, learning_rate=3e-4, warmup_steps=500,
     lr_schedule="cosine", use_amp=True, save_dir="ckpt/", save_interval=1000,
+    compile=True,  # torch.compile (best on GPU)
 ))
 stats = trainer.fit(data_fn)
 print(f"Final loss: {stats['final_loss']:.4f}")
@@ -122,7 +157,7 @@ print(f"Final loss: {stats['final_loss']:.4f}")
 from mcr_attention import save_model, load_model
 
 save_model(model, "my_model/")            # config.json + model.pt + metadata.json
-model = load_model("my_model/", device="auto")  # auto-detects V2 vs V3
+model = load_model("my_model/", device="auto")  # auto-detects V2 vs V3/V4
 ```
 
 ### Generate (O(1) per token streaming)
@@ -135,6 +170,14 @@ tokens = generate(model, prompt=[1, 2, 3], config=GenerationConfig(
     repetition_penalty=1.1, seed=42,
 ))
 # Greedy: temperature=0.0
+```
+
+### Unbounded context (long documents)
+
+```python
+logits = model.forward_chunked(long_input_ids, chunk_size=2048)
+# Same recurrence as model(long_input_ids), but peak memory is bounded by
+# one chunk — works for any length. Streaming generation is already O(1)/token.
 ```
 
 ---
@@ -151,7 +194,7 @@ Token IDs
 ┌─────────────── repeated num_layers times (pre-norm residuals) ───────────┐
 │                                                                          │
 │   m = RMSNorm(x)                                                         │
-│   C = MultiScaleMemory(m)        ── K linear recurrences:                │
+│   C = MultiScaleMemory(m)        ── K linear recurrences (unbounded):    │
 │   │        h_t = a_k · h_{t-1} + B_k · m_t   (parallel scan / 1 step)    │
 │   │        C ∈ R^{K × d}  (one compressed memory per scale)              │
 │   ▼                                                                      │
@@ -159,7 +202,7 @@ Token IDs
 │   x = x + Dropout(z)              (residual)                             │
 │   │                                                                      │
 │   ▼                                                                      │
-│   x = x + Dropout(FFN(RMSNorm(x)))  ── SwiGLU / GELU position-wise MLP   │
+│   x = x + Dropout(FFN(RMSNorm(x)))  ── fused SwiGLU / GELU MLP           │
 │                                                                          │
 └──────────────────────────────────────────────────────────────────────────┘
    │
@@ -168,15 +211,21 @@ RMSNorm → LanguageHead → logits [B, N, vocab]
 ```
 
 **Training** runs the parallel scan over the whole sequence and produces logits
-at every position. **Streaming** runs one recurrence step per token. The two are
-mathematically identical at each position — there is no train/inference gap.
+at every position. **Streaming** runs one recurrence step per token. The two
+are mathematically identical at each position — there is no train/inference
+gap.
 
-### Multi-scale memory
+### Multi-scale memory — the original idea, without fixed windows
 
-Each scale `k` has a learned decay `a_k = exp(-softplus(λ_k))` and is initialized
-so its effective horizon is roughly `L_k = scale_min · scale_factor^(k-1)` tokens
-(short scales forget fast, long scales retain). With the defaults this gives
-horizons of 256, 512, …, 32768 tokens out of the box.
+The original MCR idea is preserved: **linear windows that compress information
+linearly, then attention over the compressed vectors**. In V4 (as in V3) the
+"windows" are *soft*: each scale `k` has a learned decay
+`a_k = exp(-softplus(λ_k))` and is initialized so its effective horizon is
+roughly `L_k = scale_min · scale_factor^(k-1)` tokens (short scales forget
+fast, long scales retain). Because the recurrence is linear and unbounded,
+every scale compresses **the entire context** into its state vector — no
+fixed-size window, so context length is unlimited (info beyond a scale's
+horizon simply decays away, which is fine: they are compressions).
 
 ### Attention router
 
@@ -206,7 +255,10 @@ MCRConfig(
     ffn_hidden=0,         # 0 = auto (8/3 · d_model)
     tie_embeddings=False,
     mlp_hidden=0,         # head MLP width (0 = auto: 4 · d_model)
-    max_seq_len=32768,
+    max_seq_len=32768,    # informational only — context is unbounded in V4
+    scan_mode="chunked",  # "chunked" (V4; auto-uses Triton on CUDA) | "triton" | "analytic" | "sequential"
+    scan_chunk_size=64,   # positions per chunk in the hierarchical scan
+    memory_impl="auto",   # "auto" (batched on CUDA, looped on CPU) | "batched" | "looped"
 )
 ```
 
@@ -245,25 +297,27 @@ model = from_pretrained("username/my-mcr")
 print(model.generate_text("Once upon a time", max_new_tokens=200))
 ```
 
-`MCRForCausalLM` supports the standard HF `model.generate(...)` and works with
-`AutoModelForCausalLM.from_pretrained`.
+`MCRForCausalLM` supports the standard HF `model.generate(...)` with a real
+recurrent cache (`MCRCache`) — generation streams token by token, O(1) per
+token, and works with `AutoModelForCausalLM.from_pretrained`.
 
 ---
 
-## Compatibility: keep using V2 models
+## Compatibility: V2 and V3 models
 
-V3 loads V2 checkpoints **bit-exact** via the legacy architecture, and can
-migrate them to V3:
+| Checkpoint | On `load_model` |
+|---|---|
+| V2 (no `arch_version`) | loads the **legacy V2 class**, bit-exact behavior |
+| V3 (`arch_version` 3.x) | loads into the **V4 model** — automatic weight migration, identical math |
+| V4 | loads natively |
 
 ```python
-from mcr_attention import load_model, convert_v2_to_v3
+from mcr_attention import load_model, convert_v2_to_v4, convert_v3_to_v4
 
-old = load_model("v2_model/")        # returns the legacy V2 model, identical behavior
-convert_v2_to_v3("v2_model/", "v3_model/", num_layers=1)  # warm-start migration
+old = load_model("v2_model/")                  # legacy V2, identical behavior
+convert_v2_to_v4("v2_model/", "v4_model/", num_layers=1)  # warm-start migration
+convert_v3_to_v4("v3_model/", "v4_model/")     # pure reshape, math-identical
 ```
-
-Version is auto-detected from `config.json` (`arch_version`). Old checkpoints
-without a version load as V2.
 
 ---
 
@@ -291,16 +345,29 @@ It checks the four pillars and reports PASS/FAIL:
 3. **O(1) streaming memory** — peak memory is flat.
 4. **Train/inference identity** — parallel logits == streaming logits.
 
+Compare V4 vs V3-style internals on identical weights:
+
+```bash
+python benchmarks/bench_speed.py --d-model 256 --layers 4 --scales 8
+```
+
 Synthetic-quality tasks (copy / needle / associative recall) live in
 `mcr_attention.benchmarks`.
 
+HuggingFace integration tests run in CI (`pip install -e ".[dev,hf]"`) and
+cover `AutoModelForCausalLM`/`AutoConfig` roundtrips and streaming generation
+via the recurrent cache.
+
 ---
 
-## Development
+## Examples & development
 
 ```bash
+# Real end-to-end training in Spanish (runs on CPU in ~2-5 min):
+python examples/train_spanish_mini.py --steps 600
+
 pip install -e ".[dev]"
-pytest tests/ -v                 # 100+ tests, all green
+pytest tests/ -v                 # 116 tests, all green
 python benchmarks/run_benchmark.py
 ```
 

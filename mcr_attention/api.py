@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""High-level API for MCR-Attention V3.0.
+"""High-level API for MCR-Attention V4.0.
 
 User-friendly functions for creating, training, saving, loading, and
-generating with MCR-Attention models. The V3 :class:`Trainer` trains with a
+generating with MCR-Attention models. The V4 :class:`Trainer` trains with a
 **causal, multi-position** objective (a training signal at every position),
 cosine learning-rate decay, optional mixed precision, and selective weight
 decay — all while keeping the model's linear-cost philosophy.
@@ -36,16 +36,24 @@ def _detect_device() -> str:
     return "cpu"
 
 
-def _is_v3_config(config_dict: dict) -> bool:
-    """Heuristic: is this a V3 checkpoint config?
+def _detect_arch(config_dict: dict) -> str:
+    """Detect the checkpoint architecture: ``"v2"`` or ``"v4"``.
 
-    ``arch_version`` is authoritative when present. Truly legacy V2 checkpoints
-    have neither ``arch_version`` nor ``num_layers``.
+    * ``arch_version`` starting with ``"2"`` -> V2 (legacy class, bit-exact).
+    * ``arch_version`` starting with ``"3"`` -> V3 checkpoint: loads into the
+      V4 model with an automatic in-memory weight migration (math-identical).
+    * anything else / ``arch_version`` >= 4 -> V4 (native).
+    * Truly legacy V2 checkpoints have neither ``arch_version`` nor
+      ``num_layers`` -> V2.
     """
     ver = str(config_dict.get("arch_version", ""))
+    if ver.startswith("2"):
+        return "v2"
+    if ver.startswith("3"):
+        return "v3"
     if ver:
-        return ver.startswith("3")
-    return "num_layers" in config_dict
+        return "v4"
+    return "v2" if "num_layers" not in config_dict else "v4"
 
 
 # --------------------------------------------------------------------------- configs
@@ -113,6 +121,7 @@ class TrainingConfig:
     save_interval: int = 500
     save_dir: str | None = None
     device: str = "auto"
+    compile: bool = False  # torch.compile the model (best on GPU; CPU supported too)
 
 
 # --------------------------------------------------------------------------- trainer
@@ -155,6 +164,11 @@ class Trainer:
             _detect_device() if self.config.device == "auto" else self.config.device
         )
         self.model = model.to(self.device)
+        if self.config.compile:
+            try:
+                self.model = torch.compile(self.model)
+            except Exception as e:  # pragma: no cover - environment dependent
+                print(f"Warning: torch.compile failed, training uncompiled: {e}")
         self.optimizer = torch.optim.AdamW(
             _build_param_groups(self.model, self.config.weight_decay),
             lr=self.config.learning_rate,
@@ -308,7 +322,7 @@ class Trainer:
 
 
 def create_model(config: MCRConfig | None = None, **kwargs) -> MCRModel:
-    """Create a new V3 MCR-Attention model.
+    """Create a new V4 MCR-Attention model.
 
     Pass either a :class:`MCRConfig` or keyword arguments.
     """
@@ -333,6 +347,8 @@ def save_model(
 
     if config is None:
         config = getattr(model, "config", None)
+    if config is None:  # torch.compile wraps the model; unwrap for attributes
+        config = getattr(getattr(model, "_orig_mod", None), "config", None)
     if config is None:
         raise ValueError("No config provided and model has no .config attribute.")
 
@@ -347,10 +363,13 @@ def save_model(
 
 
 def load_model(path: str, device: str = "cpu") -> nn.Module:
-    """Load a model, auto-detecting V2 vs V3 from the saved config.
+    """Load a model, auto-detecting V2 / V3 / V4 from the saved config.
 
-    Old V2 checkpoints instantiate the legacy V2 class (bit-exact behavior);
-    V3 checkpoints instantiate :class:`MCRModel`.
+    * V2 checkpoints -> the legacy V2 class (bit-exact original behavior).
+    * V3 checkpoints -> :class:`MCRModel` (V4) with an automatic in-memory
+      weight migration. The V3 and V4 architectures compute the same math, so
+      the loaded model behaves identically to the saved V3 model.
+    * V4 checkpoints -> :class:`MCRModel` directly.
     """
     path = Path(path)
     if device == "auto":
@@ -363,19 +382,33 @@ def load_model(path: str, device: str = "cpu") -> nn.Module:
         config_dict = json.load(f)
 
     config = MCRConfig(**config_dict)
-    is_v3 = _is_v3_config(config_dict)
+    arch = _detect_arch(config_dict)
 
-    if is_v3:
-        model = MCRModel(config)
-    else:
+    if arch == "v2":
         from mcr_attention.legacy import MCRAttentionModelV2
 
         model = MCRAttentionModelV2(config)
+    else:
+        from mcr_attention.compat import _load_v4_state_dict
+
+        model = MCRModel(config)
 
     weights_path = path / "model.pt"
     if not weights_path.exists():
         raise FileNotFoundError(f"Weights not found at {weights_path}")
     state_dict = torch.load(weights_path, map_location=device, weights_only=True)
+    if arch == "v3":
+        from mcr_attention.compat import _v3_to_v4_state_dict
+
+        state_dict = _v3_to_v4_state_dict(state_dict, config)
+        print(f"  [load_model] V3 checkpoint detected — migrated to V4 weights "
+              f"(identical math). arch_version={config.arch_version}")
+    elif arch == "v4":
+        state_dict = _load_v4_state_dict(state_dict, config)
+    # RoPE inv_freq is deterministic from config; old checkpoints (V3, or V4
+    # saved before it became persistent) may lack the key — inject it.
+    if "embedding.rope.inv_freq" not in state_dict:
+        state_dict["embedding.rope.inv_freq"] = model.embedding.rope.inv_freq.detach()
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
@@ -449,12 +482,15 @@ def generate(
 
 
 def _states_to_device(states, device):
-    """Move nested streaming states to a device (V2 list or V3 nested list)."""
+    """Move streaming states to a device.
+
+    V4 states are a flat list of ``[K, B, d_state]`` tensors (one per layer);
+    V2 legacy states are a list of ``[B, d_state]`` tensors. Both are handled
+    by the same branch.
+    """
     if not states:
         return states
-    if isinstance(states[0], torch.Tensor):
-        return [s.to(device) for s in states]
-    return [[s.to(device) for s in block_states] for block_states in states]
+    return [s.to(device) for s in states]
 
 
 def _top_k_filter(logits: torch.Tensor, k: int) -> torch.Tensor:

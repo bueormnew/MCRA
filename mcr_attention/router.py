@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Attention Router for MCR-Attention V3.0.
+"""Attention Router for MCR-Attention V4.0.
 
 A **1-query x K-key** attention that combines the K multi-scale memory vectors
 into a single context vector. Applied independently at every sequence position

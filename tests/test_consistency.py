@@ -51,15 +51,14 @@ class TestTrainInferenceConsistency:
         assert torch.allclose(log_parallel, log_stream.squeeze(0), atol=1e-4)
 
     def test_consistency_holds_for_long_memory_scales(self):
-        """The V2 bug surfaced for weak-decay (long-memory) scales. Verify V3
+        """The V2 bug surfaced for weak-decay (long-memory) scales. Verify V4
         stays consistent even when decays are weak."""
         torch.manual_seed(2)
         cfg = _config(num_scales=4)
         model = MCRModel(cfg).eval()
         with torch.no_grad():
             for blk in model.blocks:
-                for sc in blk.memory.scales:
-                    sc.lambda_param.fill_(-10.0)  # near-perfect memory
+                blk.memory.lambda_param.fill_(-10.0)  # near-perfect memory
         seq = torch.randint(0, 256, (1, 40))
         log_parallel = model(seq)[:, -1, :].squeeze(0)
         states = model.init_stream_states(1)

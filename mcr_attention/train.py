@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Standalone training utilities for MCR-Attention V3.0 (causal LM).
+"""Standalone training utilities for MCR-Attention V4.0 (causal LM).
 
 A lightweight, dependency-free training loop using the causal multi-position
 objective (a training signal at every position). For a full-featured trainer
@@ -127,7 +127,7 @@ if __name__ == "__main__":
         learning_rate=1e-3, batch_size=4, seq_len=32, num_steps=50, log_interval=10, device="cpu",
     )
     print("=" * 60)
-    print("MCR-Attention V3.0 - Training Sanity Check")
+    print("MCR-Attention V4.0 - Training Sanity Check")
     print("=" * 60)
     trained = train(model_config, train_config)
     print("Sanity check complete.")

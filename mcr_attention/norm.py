@@ -13,8 +13,12 @@ class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization.
 
     ``output = x / RMS(x) * weight`` with ``RMS(x) = sqrt(mean(x^2) + eps)``.
-    Computed in float32 internally for fp16/bf16 stability. No re-centering
-    (no bias), which is cheaper than LayerNorm at comparable quality.
+    Computed in float32 internally for fp16/bf16 stability (no re-centering,
+    no bias — cheaper than LayerNorm at comparable quality).
+
+    V4: when the input is already float32 (the common training case) the
+    normalization runs directly in-place-friendly fp32 ops — no wasteful
+    float() copies; only fp16/bf16 inputs pay the cast cost.
 
     Args:
         d_model: Feature dimension.
@@ -28,6 +32,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype == torch.float32:
+            rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            return (x / rms) * self.weight
         orig_dtype = x.dtype
         x = x.float()
         rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)

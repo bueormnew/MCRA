@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""HuggingFace integration for MCR-Attention V3.0.
+"""HuggingFace integration for MCR-Attention V4.0.
 
 Provides a *real* transformers integration:
 
@@ -11,6 +11,9 @@ Provides a *real* transformers integration:
   with a causal-LM ``forward`` (loss when ``labels`` given), HF ``generate``
   support, and ``generate_text`` convenience. Registered with
   ``AutoModelForCausalLM``.
+* :class:`MCRCache` — the recurrent memory states exposed as a real
+  ``transformers`` cache, so ``model.generate(...)`` **streams token by token
+  (O(1) per token)** instead of re-running the parallel forward every step.
 * :class:`MCRAttentionForHF` — a lightweight convenience wrapper for Spaces.
 * :func:`push_to_hub` / :func:`from_pretrained` — Hub upload/download helpers.
 
@@ -35,11 +38,26 @@ from mcr_attention.api import GenerationConfig, generate as _generate_tokens, sa
 
 try:  # transformers is an optional dependency of this module only.
     from transformers import PretrainedConfig, PreTrainedModel
+    from transformers.modeling_outputs import ModelOutput
     from transformers.modeling_utils import ModuleUtilsMixin  # noqa: F401
+    try:
+        from transformers.generation import GenerationMixin
+    except ImportError:  # older transformers: PreTrainedModel already has generate
+        GenerationMixin = object  # type: ignore[misc,assignment]
+    try:
+        from transformers.cache_utils import Cache
+        _HAS_CACHE = True
+    except ImportError:  # older transformers without cache_utils
+        Cache = object  # type: ignore[misc,assignment]
+        _HAS_CACHE = False
     _HAS_TRANSFORMERS = True
 except Exception:  # pragma: no cover - exercised only without transformers
     PretrainedConfig = object  # type: ignore[misc,assignment]
     PreTrainedModel = object  # type: ignore[misc,assignment]
+    GenerationMixin = object  # type: ignore[misc,assignment]
+    ModelOutput = dict  # type: ignore[misc,assignment]
+    Cache = object  # type: ignore[misc,assignment]
+    _HAS_CACHE = False
     _HAS_TRANSFORMERS = False
 
 
@@ -70,7 +88,10 @@ class MCRPretrainedConfig(PretrainedConfig):  # type: ignore[misc]
         tie_embeddings: bool = False,
         mlp_hidden: int = 0,
         max_seq_len: int = 32768,
-        arch_version: str = "3.0.0",
+        arch_version: str = "4.1.0",
+        scan_mode: str = "chunked",
+        scan_chunk_size: int = 64,
+        memory_impl: str = "auto",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -92,6 +113,9 @@ class MCRPretrainedConfig(PretrainedConfig):  # type: ignore[misc]
         self.mlp_hidden = mlp_hidden
         self.max_seq_len = max_seq_len
         self.arch_version = arch_version
+        self.scan_mode = scan_mode
+        self.scan_chunk_size = scan_chunk_size
+        self.memory_impl = memory_impl
 
     @classmethod
     def from_mcr_config(cls, config: MCRConfig) -> "MCRPretrainedConfig":
@@ -107,11 +131,68 @@ class MCRPretrainedConfig(PretrainedConfig):  # type: ignore[misc]
 
 if _HAS_TRANSFORMERS:
 
-    class MCRForCausalLM(PreTrainedModel):  # type: ignore[misc]
+    class MCRCache(Cache):  # type: ignore[misc]
+        """Recurrent memory states exposed as a transformers ``Cache``.
+
+        One ``[K, B, d_state]`` tensor per layer. ``model.generate(...)``
+        passes this object back and forth, so every generated token costs
+        O(1) work — real streaming, no quadratic re-scoring of the prompt.
+        """
+
+        def __init__(self, states=None, length: int = 0, num_layers: int = 0) -> None:
+            # transformers >= 4.50 requires `layers` or `layer_class_to_replicate`;
+            # this cache manages its own state tensors, so an empty list suffices.
+            super().__init__(layers=[])  # type: ignore[arg-type]
+            self.states = states if states is not None else [None] * num_layers
+            self.length = length
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self.length
+
+        def get_max_length(self, layer_idx: int | None = None) -> int:
+            return 10**9  # unbounded context
+
+        def reorder_cache(self, beam_idx: torch.LongTensor):
+            device = self.states[0].device if self.states and self.states[0] is not None else beam_idx.device
+            idx = beam_idx.to(device)
+            self.states = [
+                s.index_select(1, idx) if s is not None else s for s in self.states
+            ]
+            return self
+
+        def batch_select_indices(self, indices: torch.Tensor):
+            idx = indices.to(self.states[0].device)
+            self.states = [
+                s.index_select(0, idx) if s is not None else s for s in self.states
+            ]
+            return self
+
+        def crop(self, tokens_to_remove: int) -> None:
+            self.length = max(0, self.length - tokens_to_remove)
+
+        def reset(self) -> None:
+            self.states = [None] * len(self.states)
+            self.length = 0
+
+        def update(self, key_states, value_states, layer_idx: int, *args, **kwargs):
+            # The model updates this cache directly; nothing to cache here.
+            return key_states, value_states
+
+        def __iter__(self):
+            return iter(self.states)
+
+        def __len__(self):
+            return len(self.states)
+
+        def __getitem__(self, i):
+            return self.states[i]
+
+    class MCRForCausalLM(PreTrainedModel, GenerationMixin):  # type: ignore[misc]
         """HuggingFace ``PreTrainedModel`` causal-LM wrapper around :class:`MCRModel`.
 
         Works with ``AutoModelForCausalLM.from_pretrained`` and the standard
-        ``model.generate(...)`` API.
+        ``model.generate(...)`` API. Generation streams token by token using
+        :class:`MCRCache` (the recurrent memory states) — O(1) per token.
         """
 
         config_class = MCRPretrainedConfig
@@ -125,22 +206,80 @@ if _HAS_TRANSFORMERS:
             self.model = MCRModel(config.to_mcr_config())
             self.post_init()
 
-        def forward(self, input_ids=None, labels=None, attention_mask=None, **kwargs):
-            logits = self.model(input_ids, mask=attention_mask)  # [B, N, vocab]
-            loss = None
-            if labels is not None:
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = labels[:, 1:].contiguous()
-                loss = torch.nn.functional.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1)
-                )
-            return {"loss": loss, "logits": logits} if loss is not None else {"logits": logits}
+        def forward(
+            self,
+            input_ids=None,
+            labels=None,
+            attention_mask=None,
+            past_key_values=None,
+            use_cache=True,
+            **kwargs,
+        ):
+            """Causal-LM forward with optional recurrent cache.
 
-        def prepare_inputs_for_generation(self, input_ids, **kwargs):
-            return {"input_ids": input_ids}
+            * ``past_key_values is None`` -> full parallel (prefill) forward;
+              returns logits at every position and (if ``use_cache``) the
+              resulting memory states.
+            * ``past_key_values`` is an :class:`MCRCache` -> streams the
+              (single) new token O(1), returns only its logits.
+            """
+            if past_key_values is None:
+                logits, states = self.model(input_ids, mask=attention_mask, return_states=True)
+                loss = None
+                if labels is not None:
+                    shift_logits = logits[:, :-1, :].contiguous()
+                    shift_labels = labels[:, 1:].contiguous()
+                    loss = torch.nn.functional.cross_entropy(
+                        shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1)
+                    )
+                out = {"logits": logits}
+                if loss is not None:
+                    out["loss"] = loss
+                if use_cache:
+                    out["past_key_values"] = MCRCache(states, length=input_ids.shape[1])
+                return ModelOutput(out)
+
+            # Streaming step(s): only the new token(s) should arrive here.
+            cache = past_key_values
+            states = cache.states
+            past_length = cache.get_seq_length()
+            device = input_ids.device
+            logits = None
+            for j in range(input_ids.shape[1]):
+                pos = past_length + j
+                logits, states = self.model.stream_step(input_ids[:, j:j + 1], states, pos)
+            cache.states = states
+            cache.length = past_length + input_ids.shape[1]
+            # HF generate expects [B, N, vocab] logits; stream_step returns [B, vocab].
+            logits = logits.unsqueeze(1)
+            out = {"logits": logits}
+            if labels is not None:
+                loss = torch.nn.functional.cross_entropy(logits, labels)
+                out["loss"] = loss
+            if use_cache:
+                out["past_key_values"] = cache
+            return ModelOutput(out)
+
+        def prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+            if past_key_values is not None and past_key_values.get_seq_length() > 0:
+                # Generation steps only need the current token.
+                input_ids = input_ids[:, -1:]
+            return {
+                "input_ids": input_ids,
+                "past_key_values": past_key_values,
+                "use_cache": kwargs.get("use_cache", True),
+            }
 
         def _reorder_cache(self, past_key_values, beam_idx):
+            if hasattr(past_key_values, "reorder_cache"):
+                return past_key_values.reorder_cache(beam_idx)
             return past_key_values
+
+        def _prepare_cache_for_generation(self, generation_config, model_kwargs, *args, **kwargs) -> bool:
+            """Skip the generic HF cache machinery — MCR uses its own recurrent
+            :class:`MCRCache` (the memory states), created lazily on the first
+            forward call (prefill)."""
+            return False
 
         @torch.no_grad()
         def generate_text(
@@ -153,7 +292,7 @@ if _HAS_TRANSFORMERS:
             repetition_penalty: float = 1.1,
             do_sample: bool = True,
         ) -> str:
-            if self.tokenizer is None:  # type: ignore[attr-defined]
+            if getattr(self, "tokenizer", None) is None:
                 raise RuntimeError("No tokenizer attached. Set MCRForCausalLM().tokenizer.")
             ids = self.tokenizer.encode(prompt)
             gen = _generate_tokens(
@@ -385,10 +524,9 @@ language:
 
 # {repo_id.split("/")[-1]}
 
-MCR-Attention V3.0 — Multi-Scale Compressed Recurrent Attention.
+MCR-Attention V4.0 — Multi-Scale Compressed Recurrent Attention.
 
-**Architecture**: K multi-scale linear-recurrent memory scales + a tiny 1xK
-attention router, stacked into {config.num_layers} blocks. Linear cost everywhere:
+**Architecture**: K multi-scale linear-recurrent memory scales (unbounded soft windows) + a tiny 1xK attention router, stacked into {config.num_layers} blocks. O(N) training, O(1) per-token streaming. Linear cost everywhere:
 O(N) training, O(1) per-token streaming inference.
 
 | Parameter | Value |

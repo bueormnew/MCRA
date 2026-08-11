@@ -39,3 +39,4 @@ benchmarks/_verify_results.json
 tokens.bin
 checkpoints/
 mcr-v3-es-50m/
+ckpt_*/

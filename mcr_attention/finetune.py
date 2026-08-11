@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Gerson Fabian Buenahora Ormaza (BUEORM). All rights reserved.
 # Licensed under the GNU Affero General Public License v3.0 or later.
-"""Fine-tuning utilities for MCR-Attention V3.0.
+"""Fine-tuning utilities for MCR-Attention V4.0.
 
 Selective layer freezing and parameter-efficient fine-tuning hooks, with the
 same causal multi-position objective as :class:`~mcr_attention.api.Trainer`.

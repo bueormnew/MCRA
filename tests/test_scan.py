@@ -1,4 +1,4 @@
-"""Tests for scan implementations (sequential / doubling / fast analytic)."""
+"""Tests for scan implementations (sequential / doubling / analytic / chunked)."""
 
 import torch
 
@@ -6,6 +6,7 @@ from mcr_attention.scan import (
     sequential_scan,
     associative_scan,
     fast_linear_scan,
+    chunked_scan,
     parallel_scan,
 )
 
@@ -18,11 +19,12 @@ class TestScanCorrectness:
         for name, fn in [
             ("associative", associative_scan),
             ("fast_linear", fast_linear_scan),
-            ("parallel", parallel_scan),
+            ("chunked", lambda ld, b, m: chunked_scan(ld, b, m)[0]),
+            ("parallel", lambda ld, b, m: parallel_scan(ld, b, m)[0]),
         ]:
             out = fn(log_decays, inputs, mask)
             assert torch.allclose(out, ref, atol=atol), (
-                f"{name} mismatch (max diff {(out-ref).abs().max().item():.2e})"
+                f"{name} mismatch (max diff {(out - ref).abs().max().item():.2e})"
             )
 
     def test_matches_reference_various_lengths(self):
@@ -54,6 +56,84 @@ class TestScanCorrectness:
         log_decays = -torch.rand(3, 15, 7)
         inputs = torch.randn(3, 15, 7)
         assert fast_linear_scan(log_decays, inputs).shape == (3, 15, 7)
+        out, final = chunked_scan(log_decays, inputs)
+        assert out.shape == (3, 15, 7)
+        assert final.shape == (3, 7)
+
+
+class TestChunkedScan:
+    """The V4 default scan: hierarchical chunked with carry support."""
+
+    def test_matches_reference_across_chunk_sizes(self):
+        torch.manual_seed(0)
+        for C in [1, 2, 8, 64]:
+            for L in [3, 16, 17, 100]:
+                ld = -torch.rand(2, L, 4) * 1.0
+                inp = torch.randn(2, L, 4)
+                ref = sequential_scan(ld, inp)
+                out, final = chunked_scan(ld, inp, chunk_size=C)
+                assert torch.allclose(out, ref, atol=1e-4), (
+                    f"C={C} L={L}: {(out - ref).abs().max().item():.2e}"
+                )
+                assert torch.allclose(final, ref[:, -1, :], atol=1e-4)
+
+    def test_initial_state_matches_manual(self):
+        torch.manual_seed(1)
+        for L in [1, 3, 17, 100]:
+            ld = -torch.rand(1, L, 3) * 0.5
+            inp = torch.randn(1, L, 3)
+            h0 = torch.randn(1, 3)
+            h = h0.clone()
+            ref = torch.empty_like(inp)
+            for t in range(L):
+                h = torch.exp(ld[:, t, :]) * h + inp[:, t, :]
+                ref[:, t, :] = h
+            out, final = chunked_scan(ld, inp, chunk_size=16, initial_state=h0)
+            assert torch.allclose(out, ref, atol=1e-4), (
+                f"L={L}: {(out - ref).abs().max().item():.2e}"
+            )
+            assert torch.allclose(final, ref[:, -1, :], atol=1e-4)
+
+    def test_chained_chunks_equal_full_scan(self):
+        """Streaming a long sequence through chunks == one full scan."""
+        torch.manual_seed(2)
+        ld = -torch.rand(1, 500, 5) * 0.2
+        inp = torch.randn(1, 500, 5)
+        ref, ref_final = chunked_scan(ld, inp, chunk_size=64)
+
+        h = None
+        outs = []
+        for start in range(0, 500, 97):
+            chunk = slice(start, min(start + 97, 500))
+            out, h = chunked_scan(ld[:, chunk], inp[:, chunk], chunk_size=64, initial_state=h)
+            outs.append(out)
+        out_all = torch.cat(outs, dim=1)
+        assert torch.allclose(out_all, ref, atol=1e-4)
+        assert torch.allclose(h, ref_final, atol=1e-4)
+
+    def test_gradients(self):
+        log_decays = torch.rand(2, 20, 4).neg_().requires_grad_(True)
+        inputs = torch.randn(2, 20, 4, requires_grad=True)
+        out, _ = chunked_scan(log_decays, inputs, chunk_size=8)
+        out.sum().backward()
+        assert log_decays.grad is not None and inputs.grad is not None
+        assert not torch.all(log_decays.grad == 0)
+
+    def test_final_state_roundtrip_streaming(self):
+        """final_state of one scan is the correct initial_state of the next."""
+        torch.manual_seed(3)
+        ld1 = -torch.rand(1, 30, 3) * 0.3
+        ld2 = -torch.rand(1, 30, 3) * 0.3
+        i1 = torch.randn(1, 30, 3)
+        i2 = torch.randn(1, 30, 3)
+        full_ld = torch.cat([ld1, ld2], dim=1)
+        full_i = torch.cat([i1, i2], dim=1)
+        ref, _ = chunked_scan(full_ld, full_i, chunk_size=64)
+
+        o1, f1 = chunked_scan(ld1, i1, chunk_size=64)
+        o2, f2 = chunked_scan(ld2, i2, chunk_size=64, initial_state=f1)
+        cat = torch.cat([o1, o2], dim=1)
+        assert torch.allclose(cat, ref, atol=1e-4)
 
 
 class TestScanGradients:
@@ -91,17 +171,9 @@ class TestScanMask:
 
 
 class TestFastScanIsEfficient:
-    """The fast analytic scan must be correct and active in the model's regime.
-
-    Wall-clock scaling is verified by the benchmark script
-    (``benchmarks/run_benchmark.py``); here we assert deterministic properties:
-    the fast path is taken for realistic (geometric) decays and produces the
-    correct result on long sequences.
-    """
+    """The analytic scan must be correct and active in its regime."""
 
     def test_fast_path_active_for_geometric_decays(self):
-        """Model-like decays should NOT trigger the stable fallback (cumulative
-        log-decay stays small), and must match the sequential reference."""
         L = 8192
         ld = -torch.full((1, L, 8), 1.0 / 512.0)  # cumulative = 16, well under 700
         inp = torch.randn(1, L, 8)
@@ -110,7 +182,6 @@ class TestFastScanIsEfficient:
         assert torch.allclose(out, ref, atol=1e-4)
 
     def test_fast_matches_reference_long_sequence(self):
-        """Correctness of the fast path on a long sequence with moderate decays."""
         torch.manual_seed(0)
         L = 4096
         ld = -torch.rand(1, L, 4).abs() * 0.02  # cumulative <= ~82, fast path active
