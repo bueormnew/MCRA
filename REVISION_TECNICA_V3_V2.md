@@ -23,7 +23,8 @@
 >    velocidad V4 vs V3-style (`benchmarks/bench_speed.py`), ejemplo real de
 >    entrenamiento en español (`examples/train_spanish_mini.py`).
 > 5. **Aprendizaje real demostrado:** el ejemplo entrena un LM char-level sobre
->    el Quijote y baja de pérdida 3.85 → ~2.0 (azar ln(48)≈3.87) en CPU.
+>    el Quijote y baja de pérdida 3.85 → 1.75 (azar ln(48)≈3.87) en CPU,
+>    generando texto reconocible del corpus.
 > 6. **Compatibilidad:** los checkpoints V3 se cargan solos en V4 con migración
 >    de pesos pura (matemática idéntica); V2 sigue cargando bit-exact.
 >    `convert_v2_to_v4` / `convert_v3_to_v4` migran directorios.
